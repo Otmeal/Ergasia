@@ -11,6 +11,7 @@ import { StatisticsPage } from './features/statistics/StatisticsPage'
 import { CalendarPage } from './features/work-blocks/CalendarPage'
 import { createCalendarEvents } from './features/work-blocks/calendarEvents'
 import { ListPage } from './features/work-blocks/ListPage'
+import type { ActiveTracking } from './features/work-blocks/ListPage'
 import { WorkBlockContextMenu } from './features/work-blocks/WorkBlockContextMenu'
 import { WorkBlockEditorModal } from './features/work-blocks/WorkBlockEditorModal'
 import { useWorkBlockEditor } from './features/work-blocks/useWorkBlockEditor'
@@ -45,6 +46,27 @@ function App() {
       workspace.workBlocks,
     ],
   )
+
+  const activeTracking = useMemo<ActiveTracking | null>(() => {
+    if (!tracking.trackingStartedAt) {
+      return null
+    }
+
+    return {
+      title: tracking.trackingDraft.title.trim() || '追蹤中…',
+      startedAt: tracking.trackingStartedAt.toISOString(),
+      endedAt: new Date(
+        Math.max(tracking.nowTick, tracking.trackingStartedAt.getTime() + 1000),
+      ).toISOString(),
+      tags: workspace.tags.filter((tag) => tracking.trackingDraft.tagIds.includes(tag.id)),
+    }
+  }, [
+    tracking.nowTick,
+    tracking.trackingDraft.tagIds,
+    tracking.trackingDraft.title,
+    tracking.trackingStartedAt,
+    workspace.tags,
+  ])
 
   function openTrackingEditor() {
     if (!tracking.trackingStartedAt) {
@@ -134,6 +156,8 @@ function App() {
               />
             ) : (
               <ListPage
+                activeTracking={activeTracking}
+                onSelectTracking={openTrackingEditor}
                 onSelect={workBlockEditor.openEditor}
                 onStartTracking={(title, tagIds) => void tracking.startTracking(title, tagIds)}
                 selectedBlockId={workBlockEditor.selectedBlockId}
