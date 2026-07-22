@@ -66,6 +66,14 @@ tr.selected td {
   background: var(--surface-subtle);
 }
 
+.tracking-list-section th {
+  color: var(--accent-strong);
+}
+
+.tracking-list-row td {
+  background: var(--accent-soft);
+}
+
 .list-group-toggle {
   display: inline-flex;
   align-items: center;
