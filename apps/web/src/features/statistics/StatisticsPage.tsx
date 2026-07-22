@@ -8,7 +8,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import type { WorkBlock } from '../../types'
+import { TagPills } from '../../components/TagPills'
+import type { Tag, WorkBlock } from '../../types'
 import { durationMinutes, formatMinutes } from '../../utils/dateTime'
 
 type StatsPreset = 'day' | 'week' | 'month' | 'custom'
@@ -27,6 +28,14 @@ type TagStat = {
 
 type DayPoint = {
   key: string
+  minutes: number
+}
+
+type TitleTagStat = {
+  key: string
+  title: string
+  tags: Tag[]
+  count: number
   minutes: number
 }
 
@@ -87,6 +96,7 @@ function buildStats(workBlocks: WorkBlock[], range: StatsRange) {
   const to = toEnd.getTime()
 
   const stats = new Map<string, TagStat>()
+  const titleTagStats = new Map<string, TitleTagStat>()
   const dailyMap = new Map<string, number>()
   let totalMinutes = 0
 
@@ -99,6 +109,23 @@ function buildStats(workBlocks: WorkBlock[], range: StatsRange) {
 
     const minutes = durationMinutes(block.startedAt, block.endedAt)
     totalMinutes += minutes
+
+    const title = block.title.trim()
+    const tags = [...block.tags].sort((a, b) => a.id.localeCompare(b.id))
+    const titleTagKey = JSON.stringify([title, tags.map((tag) => tag.id)])
+    const titleTagStat = titleTagStats.get(titleTagKey)
+    if (titleTagStat) {
+      titleTagStat.count += 1
+      titleTagStat.minutes += minutes
+    } else {
+      titleTagStats.set(titleTagKey, {
+        key: titleTagKey,
+        title,
+        tags,
+        count: 1,
+        minutes,
+      })
+    }
 
     const dayKey = toDateInput(startedDate)
     dailyMap.set(dayKey, (dailyMap.get(dayKey) ?? 0) + minutes)
@@ -119,6 +146,9 @@ function buildStats(workBlocks: WorkBlock[], range: StatsRange) {
   }
 
   const rows = [...stats.values()].sort((a, b) => b.minutes - a.minutes)
+  const titleTagRows = [...titleTagStats.values()].sort(
+    (a, b) => b.minutes - a.minutes || a.title.localeCompare(b.title, 'zh-TW'),
+  )
   const maxMinutes = rows.reduce((max, row) => Math.max(max, row.minutes), 0)
 
   const days: DayPoint[] = []
@@ -127,7 +157,7 @@ function buildStats(workBlocks: WorkBlock[], range: StatsRange) {
     days.push({ key, minutes: dailyMap.get(key) ?? 0 })
   }
 
-  return { rows, totalMinutes, maxMinutes, days }
+  return { rows, titleTagRows, totalMinutes, maxMinutes, days }
 }
 
 type DailyChartProps = {
@@ -202,7 +232,7 @@ export function StatisticsPage({ workBlocks }: StatisticsPageProps) {
   const [preset, setPreset] = useState<StatsPreset>('month')
   const [range, setRange] = useState<StatsRange>(() => presetRange('month'))
 
-  const { rows, totalMinutes, maxMinutes, days } = useMemo(
+  const { rows, titleTagRows, totalMinutes, maxMinutes, days } = useMemo(
     () => buildStats(workBlocks, range),
     [workBlocks, range],
   )
@@ -279,43 +309,72 @@ export function StatisticsPage({ workBlocks }: StatisticsPageProps) {
             </div>
           ) : null}
 
-          <table className="stats-table">
-            <thead>
-              <tr>
-                <th>標籤</th>
-                <th>占比</th>
-                <th>時數</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => {
-                const ratio = totalMinutes > 0 ? row.minutes / totalMinutes : 0
-                const barWidth = maxMinutes > 0 ? (row.minutes / maxMinutes) * 100 : 0
-                const color = row.color ?? 'var(--muted)'
+          <section className="stats-breakdown">
+            <h3 className="stats-chart-title">依標籤</h3>
+            <table className="stats-table">
+              <thead>
+                <tr>
+                  <th>標籤</th>
+                  <th>占比</th>
+                  <th>時數</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => {
+                  const ratio = totalMinutes > 0 ? row.minutes / totalMinutes : 0
+                  const barWidth = maxMinutes > 0 ? (row.minutes / maxMinutes) * 100 : 0
+                  const color = row.color ?? 'var(--muted)'
 
-                return (
-                  <tr key={row.id ?? UNTAGGED_KEY}>
+                  return (
+                    <tr key={row.id ?? UNTAGGED_KEY}>
+                      <td>
+                        <span className="tag-pill" style={{ borderColor: color }}>
+                          <span className="color-dot" style={{ backgroundColor: color }} />
+                          {row.name}
+                        </span>
+                      </td>
+                      <td className="stats-bar-cell">
+                        <span className="stats-bar-track">
+                          <span
+                            className="stats-bar-fill"
+                            style={{ width: `${barWidth}%`, backgroundColor: color }}
+                          />
+                        </span>
+                        <span className="stats-bar-percent">{Math.round(ratio * 100)}%</span>
+                      </td>
+                      <td>{formatMinutes(row.minutes)}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </section>
+
+          <section className="stats-breakdown">
+            <h3 className="stats-chart-title">依標題與標籤組合</h3>
+            <table className="stats-table">
+              <thead>
+                <tr>
+                  <th>標題</th>
+                  <th>標籤組合</th>
+                  <th>次數</th>
+                  <th>總時數</th>
+                </tr>
+              </thead>
+              <tbody>
+                {titleTagRows.map((row) => (
+                  <tr key={row.key}>
+                    <td className="stats-title-cell">{row.title}</td>
                     <td>
-                      <span className="tag-pill" style={{ borderColor: color }}>
-                        <span className="color-dot" style={{ backgroundColor: color }} />
-                        {row.name}
-                      </span>
+                      <TagPills tags={row.tags} />
                     </td>
-                    <td className="stats-bar-cell">
-                      <span className="stats-bar-track">
-                        <span
-                          className="stats-bar-fill"
-                          style={{ width: `${barWidth}%`, backgroundColor: color }}
-                        />
-                      </span>
-                      <span className="stats-bar-percent">{Math.round(ratio * 100)}%</span>
-                    </td>
+                    <td>{row.count}</td>
                     <td>{formatMinutes(row.minutes)}</td>
                   </tr>
-                )
-              })}
-            </tbody>
-          </table>
+                ))}
+              </tbody>
+            </table>
+          </section>
         </>
       )}
     </div>

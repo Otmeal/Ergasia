@@ -78,6 +78,18 @@
   width: 100%;
 }
 
+.stats-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  overflow-x: auto;
+}
+
+.stats-title-cell {
+  color: var(--text-strong);
+  font-weight: 700;
+}
+
 .stats-bar-cell {
   display: flex;
   align-items: center;
