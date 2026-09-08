@@ -105,7 +105,7 @@ function App() {
   }
 
   return (
-    <main className="app-shell">
+    <main className={`app-shell${viewMode === 'calendar' ? ' app-shell--fill' : ''}`}>
       <AppHeader viewMode={viewMode} onViewModeChange={setViewMode} />
       <StatusLine status={workspace.status} />
 

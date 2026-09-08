@@ -1,7 +1,19 @@
 .calendar-wrap {
-  height: calc(100svh - 184px);
-  min-height: 620px;
+  flex: 1;
+  min-height: 0;
   padding: 12px;
+  --calendar-slot-height: 21px;
+}
+
+/*
+ * FullCalendar 以 `.fc-timegrid-slot:empty:before { content: "\00a0" }` 填入 nbsp，
+ * table cell 的 height 又只是下限，故 line-height 會把格高卡死在 1.5em（21px）而縮不小。
+ * 讓 line-height 跟著格高走，line box 就不再構成地板；標籤文字在極小格高時會溢出，
+ * 但此時 slotLabelInterval 已拉大到 30 分／1 小時，不致互相重疊。
+ */
+.calendar-wrap .fc .fc-timegrid-slot {
+  height: var(--calendar-slot-height);
+  line-height: var(--calendar-slot-height);
 }
 
 .fc {
@@ -43,16 +55,8 @@
   color: var(--text-strong) !important;
 }
 
-@media (max-width: 1100px) {
-  .calendar-wrap {
-    height: 680px;
-  }
-}
-
 @media (max-width: 720px) {
   .calendar-wrap {
-    height: 620px;
-    min-height: 620px;
     padding: 8px;
   }
 }

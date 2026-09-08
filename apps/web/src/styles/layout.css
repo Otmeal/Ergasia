@@ -235,3 +235,38 @@ textarea:focus-visible {
     min-width: 0;
   }
 }
+
+.app-shell--fill {
+  height: 100svh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.app-shell--fill .workspace {
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+}
+
+.app-shell--fill .main-surface {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/*
+ * 視窗過矮時（橫置手機、分割視窗）填滿模式會把日曆壓到近乎零高，
+ * 且 .main-surface 的 overflow: hidden 讓內容無處可捲。此時退回頁面捲動。
+ */
+@media (max-height: 640px) {
+  .app-shell--fill {
+    height: auto;
+    min-height: 100svh;
+    overflow: visible;
+  }
+
+  .app-shell--fill .calendar-wrap {
+    min-height: 520px;
+  }
+}
