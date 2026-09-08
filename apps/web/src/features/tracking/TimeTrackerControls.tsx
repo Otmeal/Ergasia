@@ -81,7 +81,7 @@ export function TimeTrackerControls({
           tracking.elapsedEditing
             ? tracking.elapsedDraft
             : tracking.trackingStartedAt
-              ? formatElapsed(tracking.nowTick - tracking.trackingStartedAt.getTime())
+              ? formatElapsed(tracking.trackingElapsedMs)
               : '00:00:00'
         }
         disabled={!tracking.trackingStartedAt}
@@ -96,6 +96,22 @@ export function TimeTrackerControls({
           }
         }}
       />
+      {tracking.trackingStartedAt ? (
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={tracking.isPaused ? '繼續計時' : '暫停計時'}
+          onClick={() => {
+            if (tracking.isPaused) {
+              void tracking.resumeTracking()
+            } else {
+              void tracking.pauseTracking()
+            }
+          }}
+        >
+          {tracking.isPaused ? '▶' : '⏸'}
+        </button>
+      ) : null}
       <button
         type="button"
         className={tracking.trackingStartedAt ? 'danger-action' : 'primary-action'}

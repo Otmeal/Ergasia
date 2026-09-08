@@ -32,13 +32,13 @@ function App() {
       createCalendarEvents(
         workspace.workBlocks,
         tracking.trackingStartedAt,
-        tracking.nowTick,
+        tracking.trackingElapsedMs,
         tracking.trackingDraft.tagIds,
         tracking.trackingDraft.title,
         workspace.tags,
       ),
     [
-      tracking.nowTick,
+      tracking.trackingElapsedMs,
       tracking.trackingDraft.tagIds,
       tracking.trackingDraft.title,
       tracking.trackingStartedAt,
@@ -52,16 +52,19 @@ function App() {
       return null
     }
 
+    const title = tracking.trackingDraft.title.trim() || '追蹤中…'
+
     return {
-      title: tracking.trackingDraft.title.trim() || '追蹤中…',
+      title: tracking.isPaused ? `${title}（暫停中）` : title,
       startedAt: tracking.trackingStartedAt.toISOString(),
       endedAt: new Date(
-        Math.max(tracking.nowTick, tracking.trackingStartedAt.getTime() + 1000),
+        tracking.trackingStartedAt.getTime() + Math.max(tracking.trackingElapsedMs, 1000),
       ).toISOString(),
       tags: workspace.tags.filter((tag) => tracking.trackingDraft.tagIds.includes(tag.id)),
     }
   }, [
-    tracking.nowTick,
+    tracking.isPaused,
+    tracking.trackingElapsedMs,
     tracking.trackingDraft.tagIds,
     tracking.trackingDraft.title,
     tracking.trackingStartedAt,
@@ -73,7 +76,11 @@ function App() {
       return
     }
 
-    workBlockEditor.openTrackingEditor(tracking.trackingStartedAt, tracking.trackingDraft)
+    workBlockEditor.openTrackingEditor(
+      tracking.trackingStartedAt,
+      new Date(tracking.trackingStartedAt.getTime() + Math.max(tracking.trackingElapsedMs, 1000)),
+      tracking.trackingDraft,
+    )
   }
 
   function handleBlockSubmit(event: FormEvent<HTMLFormElement>) {

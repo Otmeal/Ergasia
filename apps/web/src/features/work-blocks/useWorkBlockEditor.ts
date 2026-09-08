@@ -21,7 +21,11 @@ export type WorkBlockEditor = {
   contextMenu: ContextMenuState
   selectBlock: (block: WorkBlock) => void
   openEditor: (block: WorkBlock) => void
-  openTrackingEditor: (startedAt: Date, form: Pick<BlockForm, 'title' | 'notes' | 'tagIds'>) => void
+  openTrackingEditor: (
+    startedAt: Date,
+    endedAt: Date,
+    form: Pick<BlockForm, 'title' | 'notes' | 'tagIds'>,
+  ) => void
   closeEditor: () => void
   saveBlock: () => Promise<void>
   deleteBlock: (blockId: string) => Promise<void>
@@ -76,13 +80,13 @@ export function useWorkBlockEditor(
   )
 
   const openTrackingEditor = useCallback(
-    (startedAt: Date, form: Pick<BlockForm, 'title' | 'notes' | 'tagIds'>) => {
+    (startedAt: Date, endedAt: Date, form: Pick<BlockForm, 'title' | 'notes' | 'tagIds'>) => {
       setSelectedBlockId(null)
       setBlockForm({
         title: form.title,
         notes: form.notes,
         startedAt: toDateTimeLocal(startedAt),
-        endedAt: toDateTimeLocal(new Date()),
+        endedAt: toDateTimeLocal(endedAt),
         tagIds: form.tagIds,
       })
       setIsTrackingEdit(true)

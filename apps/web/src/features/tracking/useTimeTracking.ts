@@ -1,17 +1,24 @@
 import { useCallback, useEffect, useState } from 'react'
 import { removeMetadata, setMetadata } from '../../localData'
 import type { WorkBlock } from '../../types'
-import { addMinutes, parseElapsed } from '../../utils/dateTime'
+import { addMinutes, formatElapsed, parseElapsed } from '../../utils/dateTime'
 import { getErrorMessage } from '../../utils/presentation'
 import type { WorkspaceData } from '../workspace/useWorkspaceData'
-import { defaultTrackingDraft, readTrackingState, trackingDraftKey, trackingStorageKey } from './storage'
+import {
+  defaultTrackingDraft,
+  readTrackingState,
+  trackingDraftKey,
+  trackingPausedElapsedKey,
+  trackingStorageKey,
+} from './storage'
 import type { TrackingDraft } from './types'
 import type { BlockForm } from '../work-blocks/types'
 
 export type TimeTracking = {
   trackingStartedAt: Date | null
   trackingDraft: TrackingDraft
-  nowTick: number
+  isPaused: boolean
+  trackingElapsedMs: number
   elapsedEditing: boolean
   elapsedDraft: string
   trackingTagPickerOpen: boolean
@@ -26,11 +33,14 @@ export type TimeTracking = {
   toggleTimeTrack: () => Promise<WorkBlock | null>
   startTracking: (title: string, tagIds: string[]) => Promise<void>
   commitTrackingEdit: (form: BlockForm) => boolean
+  pauseTracking: () => Promise<void>
+  resumeTracking: () => Promise<void>
 }
 
 export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
   const [trackingStartedAt, setTrackingStartedAt] = useState<Date | null>(null)
   const [nowTick, setNowTick] = useState(() => Date.now())
+  const [pausedElapsedMs, setPausedElapsedMs] = useState<number | null>(null)
   const [elapsedEditing, setElapsedEditing] = useState(false)
   const [elapsedDraft, setElapsedDraft] = useState('')
   const [trackingDraft, setTrackingDraft] = useState<TrackingDraft>(() => ({ ...defaultTrackingDraft }))
@@ -49,6 +59,7 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
 
         setTrackingStartedAt(tracking.startedAt)
         setTrackingDraft(tracking.draft)
+        setPausedElapsedMs(tracking.pausedElapsedMs)
       })
       .catch((error: unknown) => {
         if (!cancelled) {
@@ -61,8 +72,18 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
     }
   }, [setStatus])
 
+  const isPaused = pausedElapsedMs !== null
+  const trackingElapsedMs = trackingStartedAt
+    ? pausedElapsedMs ?? nowTick - trackingStartedAt.getTime()
+    : 0
+
+  const currentElapsedMs = useCallback(
+    () => (trackingStartedAt ? pausedElapsedMs ?? Math.max(0, Date.now() - trackingStartedAt.getTime()) : 0),
+    [pausedElapsedMs, trackingStartedAt],
+  )
+
   useEffect(() => {
-    if (!trackingStartedAt) {
+    if (!trackingStartedAt || isPaused) {
       return
     }
 
@@ -70,7 +91,7 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
     const id = window.setInterval(() => setNowTick(Date.now()), 1000)
 
     return () => window.clearInterval(id)
-  }, [trackingStartedAt])
+  }, [trackingStartedAt, isPaused])
 
   const persistTrackingDraft = useCallback((draft: TrackingDraft) => {
     setTrackingDraft(draft)
@@ -101,6 +122,8 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
 
   const toggleTimeTrack = useCallback(async (): Promise<WorkBlock | null> => {
     if (!trackingStartedAt) {
+      await removeMetadata(trackingPausedElapsedKey)
+      setPausedElapsedMs(null)
       const start = new Date()
       await setMetadata(trackingStorageKey, start.toISOString())
       await setMetadata(trackingDraftKey, trackingDraft)
@@ -110,7 +133,7 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
     }
 
     try {
-      const endedAt = new Date()
+      const endedAt = new Date(trackingStartedAt.getTime() + currentElapsedMs())
       const safeEnd = endedAt > trackingStartedAt ? endedAt : addMinutes(trackingStartedAt, 1)
       const created = await createWorkBlock({
         title: trackingDraft.title.trim() || '未命名時間區塊',
@@ -122,8 +145,10 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
 
       await removeMetadata(trackingStorageKey)
       await removeMetadata(trackingDraftKey)
+      await removeMetadata(trackingPausedElapsedKey)
       setTrackingStartedAt(null)
       setTrackingDraft({ ...defaultTrackingDraft })
+      setPausedElapsedMs(null)
       setStatus('已停止追蹤，時間區塊已建立。')
       void runSync()
       return created
@@ -131,7 +156,7 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
       setStatus(getErrorMessage(error))
       return null
     }
-  }, [createWorkBlock, runSync, setStatus, trackingDraft, trackingStartedAt])
+  }, [createWorkBlock, currentElapsedMs, runSync, setStatus, trackingDraft, trackingStartedAt])
 
   const startTracking = useCallback(
     async (title: string, tagIds: string[]): Promise<void> => {
@@ -140,6 +165,8 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
         return
       }
 
+      await removeMetadata(trackingPausedElapsedKey)
+      setPausedElapsedMs(null)
       const start = new Date()
       const draft: TrackingDraft = { title: title.trim() || '未命名時間區塊', notes: '', tagIds }
       await setMetadata(trackingStorageKey, start.toISOString())
@@ -172,10 +199,20 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
       setTrackingStartedAt(start)
       setTrackingDraft(draft)
       setNowTick(Date.now())
+
+      if (pausedElapsedMs !== null) {
+        const end = new Date(form.endedAt)
+        const nextElapsed = Number.isNaN(end.getTime())
+          ? pausedElapsedMs
+          : Math.max(0, end.getTime() - start.getTime())
+        void setMetadata(trackingPausedElapsedKey, nextElapsed)
+        setPausedElapsedMs(nextElapsed)
+      }
+
       setStatus('追蹤資料已更新。')
       return true
     },
-    [setStatus],
+    [pausedElapsedMs, setStatus],
   )
 
   const beginEditElapsed = useCallback(() => {
@@ -183,13 +220,9 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
       return
     }
 
-    const totalSeconds = Math.max(0, Math.floor((Date.now() - trackingStartedAt.getTime()) / 1000))
-    const hours = Math.floor(totalSeconds / 3600).toString().padStart(2, '0')
-    const minutes = Math.floor((totalSeconds % 3600) / 60).toString().padStart(2, '0')
-    const seconds = (totalSeconds % 60).toString().padStart(2, '0')
-    setElapsedDraft(`${hours}:${minutes}:${seconds}`)
+    setElapsedDraft(formatElapsed(currentElapsedMs()))
     setElapsedEditing(true)
-  }, [trackingStartedAt])
+  }, [currentElapsedMs, trackingStartedAt])
 
   const commitElapsed = useCallback(() => {
     setElapsedEditing(false)
@@ -199,18 +232,54 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
       return
     }
 
+    if (pausedElapsedMs !== null) {
+      const pausedAt = trackingStartedAt.getTime() + pausedElapsedMs
+      const start = new Date(pausedAt - ms)
+      void setMetadata(trackingStorageKey, start.toISOString())
+      void setMetadata(trackingPausedElapsedKey, ms)
+      setTrackingStartedAt(start)
+      setPausedElapsedMs(ms)
+      return
+    }
+
     const start = new Date(Date.now() - ms)
     void setMetadata(trackingStorageKey, start.toISOString())
     setTrackingStartedAt(start)
     setNowTick(Date.now())
-  }, [elapsedDraft, trackingStartedAt])
+  }, [elapsedDraft, pausedElapsedMs, trackingStartedAt])
 
   const cancelEditElapsed = useCallback(() => setElapsedEditing(false), [])
+
+  const pauseTracking = useCallback(async (): Promise<void> => {
+    if (!trackingStartedAt || isPaused) {
+      return
+    }
+
+    const elapsed = Math.max(0, Date.now() - trackingStartedAt.getTime())
+    await setMetadata(trackingPausedElapsedKey, elapsed)
+    setPausedElapsedMs(elapsed)
+    setStatus('已暫停計時。')
+  }, [isPaused, setStatus, trackingStartedAt])
+
+  const resumeTracking = useCallback(async (): Promise<void> => {
+    if (pausedElapsedMs === null) {
+      return
+    }
+
+    const start = new Date(Date.now() - pausedElapsedMs)
+    await setMetadata(trackingStorageKey, start.toISOString())
+    await removeMetadata(trackingPausedElapsedKey)
+    setTrackingStartedAt(start)
+    setPausedElapsedMs(null)
+    setNowTick(Date.now())
+    setStatus('已繼續計時。')
+  }, [pausedElapsedMs, setStatus])
 
   return {
     trackingStartedAt,
     trackingDraft,
-    nowTick,
+    isPaused,
+    trackingElapsedMs,
     elapsedEditing,
     elapsedDraft,
     trackingTagPickerOpen,
@@ -225,5 +294,7 @@ export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
     toggleTimeTrack,
     startTracking,
     commitTrackingEdit,
+    pauseTracking,
+    resumeTracking,
   }
 }

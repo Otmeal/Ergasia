@@ -9,7 +9,7 @@ const untaggedColor = '#9aa3a8'
 export function createCalendarEvents(
   workBlocks: WorkBlock[],
   trackingStartedAt: Date | null,
-  nowTick: number,
+  trackingElapsedMs: number,
   trackingTagIds: string[],
   trackingTitle: string,
   tags: Tag[],
@@ -35,7 +35,7 @@ export function createCalendarEvents(
       id: trackingEventId,
       title: trackingTitle.trim() || '追蹤中…',
       start: trackingStartedAt.toISOString(),
-      end: new Date(Math.max(nowTick, trackingStartedAt.getTime() + 1000)).toISOString(),
+      end: new Date(trackingStartedAt.getTime() + Math.max(trackingElapsedMs, 1000)).toISOString(),
       borderColor: trackingColor ?? defaultColor,
       classNames: ['tracking-event'],
       editable: false,

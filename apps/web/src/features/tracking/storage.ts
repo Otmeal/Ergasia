@@ -1,17 +1,24 @@
-import { getMetadata, setMetadata } from '../../localData'
+import { getMetadata, removeMetadata, setMetadata } from '../../localData'
 import type { TrackingDraft } from './types'
 
 export const trackingStorageKey = 'ergasia.tracking.startedAt'
 export const trackingDraftKey = 'ergasia.tracking.draft'
+export const trackingPausedElapsedKey = 'ergasia.tracking.pausedElapsedMs'
 export const defaultTrackingDraft: TrackingDraft = { title: '', notes: '', tagIds: [] }
 
-export async function readTrackingState(): Promise<{ draft: TrackingDraft; startedAt: Date | null }> {
-  const [storedDraft, storedStartedAt] = await Promise.all([
+export async function readTrackingState(): Promise<{
+  draft: TrackingDraft
+  startedAt: Date | null
+  pausedElapsedMs: number | null
+}> {
+  const [storedDraft, storedStartedAt, storedPausedElapsedMs] = await Promise.all([
     getMetadata<Partial<TrackingDraft>>(trackingDraftKey),
     getMetadata<string>(trackingStorageKey),
+    getMetadata<number>(trackingPausedElapsedKey),
   ])
   let draft = normalizeTrackingDraft(storedDraft)
   let startedAt = parseTrackingStart(storedStartedAt)
+  let pausedElapsedMs = parsePausedElapsedMs(storedPausedElapsedMs)
 
   if (!storedDraft) {
     const legacyDraft = readLegacyJson(trackingDraftKey)
@@ -38,7 +45,12 @@ export async function readTrackingState(): Promise<{ draft: TrackingDraft; start
     }
   }
 
-  return { draft, startedAt }
+  if (!startedAt) {
+    pausedElapsedMs = null
+    void removeMetadata(trackingPausedElapsedKey)
+  }
+
+  return { draft, startedAt, pausedElapsedMs }
 }
 
 export function normalizeTrackingDraft(value: unknown): TrackingDraft {
@@ -60,6 +72,10 @@ function parseTrackingStart(value: unknown): Date | null {
 
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? null : date
+}
+
+function parsePausedElapsedMs(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
 }
 
 function readLegacyJson(key: string): unknown {
