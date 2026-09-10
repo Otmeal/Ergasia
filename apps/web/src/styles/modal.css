@@ -41,6 +41,10 @@
   margin: auto;
 }
 
+.work-block-editor-modal {
+  width: min(720px, 100%);
+}
+
 .editor-header h2 {
   font-size: 22px;
 }

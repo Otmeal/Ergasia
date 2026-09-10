@@ -224,6 +224,7 @@ tr.selected td {
 
 .markdown-preview {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   color: var(--text);
   overflow-wrap: anywhere;
@@ -232,6 +233,7 @@ tr.selected td {
 .markdown-preview h3,
 .markdown-preview h4,
 .markdown-preview h5,
+.markdown-preview h6,
 .markdown-preview p,
 .markdown-preview ul,
 .markdown-preview ol,
@@ -241,13 +243,20 @@ tr.selected td {
 
 .markdown-preview h3,
 .markdown-preview h4,
-.markdown-preview h5 {
+.markdown-preview h5,
+.markdown-preview h6 {
   color: var(--text-strong);
 }
 
 .markdown-preview ul,
 .markdown-preview ol {
   padding-left: 20px;
+}
+
+.markdown-preview li > ul,
+.markdown-preview li > ol,
+.markdown-preview li > p + p {
+  margin-top: 4px;
 }
 
 .markdown-preview code {
@@ -272,12 +281,23 @@ tr.selected td {
   color: var(--accent-strong);
 }
 
+.markdown-preview img {
+  max-width: 100%;
+  height: auto;
+}
+
 .block-editor-form {
   grid-template-columns: minmax(0, 1fr);
 }
 
 .block-editor-form > * {
   min-width: 0;
+}
+
+.block-editor-form .notes-section textarea,
+.block-editor-form .markdown-panel {
+  min-height: clamp(240px, 40vh, 420px);
+  line-height: 1.6;
 }
 
 .block-editor-form .title-input {

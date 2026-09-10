@@ -72,7 +72,7 @@ export function WorkBlockEditorModal({
 
   return (
     <div className="modal-overlay" role="presentation" onMouseDown={handleOverlayMouseDown}>
-      <div className="modal-card surface" role="dialog" aria-modal="true">
+      <div className="modal-card work-block-editor-modal surface" role="dialog" aria-modal="true">
         <div className="surface-header editor-header">
           <h2>{heading}</h2>
           <button type="button" className="icon-button" aria-label="關閉" onClick={onClose}>
@@ -202,7 +202,8 @@ export function WorkBlockEditorModal({
               </div>
             ) : (
               <textarea
-                rows={8}
+                rows={12}
+                aria-label="Notes"
                 placeholder="支援 Markdown"
                 value={blockForm.notes}
                 onChange={(event) => onUpdate('notes', event.target.value)}
