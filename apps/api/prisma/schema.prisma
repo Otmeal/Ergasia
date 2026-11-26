@@ -7,24 +7,44 @@ datasource db {
 }
 
 model WorkBlock {
-  id        String   @id @default(uuid())
+  id        String          @id @default(uuid())
   title     String
   notes     String?
   startedAt DateTime
   endedAt   DateTime
   tags      Tag[]
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  groupId   String?
+  group     WorkBlockGroup? @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  segments  Json?
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
 
   @@index([startedAt])
   @@index([endedAt])
+  @@index([groupId])
 }
 
 model Tag {
+  id              String           @id @default(uuid())
+  name            String           @unique
+  color           String
+  workBlocks      WorkBlock[]
+  workBlockGroups WorkBlockGroup[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+}
+
+model WorkBlockGroup {
   id         String      @id @default(uuid())
-  name       String      @unique
-  color      String
+  title      String
+  notes      String?
+  tags       Tag[]
   workBlocks WorkBlock[]
   createdAt  DateTime    @default(now())
   updatedAt  DateTime    @updatedAt
+}
+
+model SyncReceipt {
+  operationId String   @id
+  createdAt   DateTime @default(now())
 }

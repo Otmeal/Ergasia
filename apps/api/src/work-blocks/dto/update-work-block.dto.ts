@@ -1,7 +1,18 @@
-import { IsArray, IsISO8601, IsOptional, IsString, MinLength } from 'class-validator';
+import { Type } from 'class-transformer';
+import {
+  IsArray,
+  IsISO8601,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MinLength,
+  ValidateIf,
+  ValidateNested,
+} from 'class-validator';
+import { SegmentDto } from './segment.dto';
 
 export class UpdateWorkBlockDto {
-  @IsOptional()
+  @ValidateIf((_, value: unknown) => value !== undefined)
   @IsString()
   @MinLength(1)
   title?: string;
@@ -17,6 +28,16 @@ export class UpdateWorkBlockDto {
   @IsOptional()
   @IsISO8601()
   endedAt?: string;
+
+  @IsOptional()
+  @IsUUID()
+  groupId?: string | null;
+
+  @ValidateIf((_, value: unknown) => value !== undefined)
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => SegmentDto)
+  segments?: SegmentDto[];
 
   @IsOptional()
   @IsArray()

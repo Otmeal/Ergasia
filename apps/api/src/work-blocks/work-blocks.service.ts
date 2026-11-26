@@ -1,4 +1,8 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateWorkBlockDto } from './dto/create-work-block.dto';
 import { UpdateWorkBlockDto } from './dto/update-work-block.dto';
@@ -19,11 +23,20 @@ export class WorkBlocksService {
     const fromDate = from ? this.parseDate(from, 'from') : undefined;
     const toDate = to ? this.parseDate(to, 'to') : undefined;
 
-    return this.prisma.workBlock.findMany({
+    const blocks = await this.prisma.workBlock.findMany({
       where: this.buildRangeFilter(fromDate, toDate),
       include: includeTags,
       orderBy: [{ startedAt: 'asc' }, { createdAt: 'asc' }],
     });
+    const normalized = blocks.map((block) => this.normalizeBlock(block));
+    if (!fromDate || !toDate) return normalized;
+    return normalized.filter((block) =>
+      block.segments.some(
+        (segment) =>
+          Date.parse(segment.startedAt) < toDate.getTime() &&
+          Date.parse(segment.endedAt) > fromDate.getTime(),
+      ),
+    );
   }
 
   async findOne(id: string) {
@@ -36,62 +49,125 @@ export class WorkBlocksService {
       throw new NotFoundException('Work block not found.');
     }
 
-    return workBlock;
+    return this.normalizeBlock(workBlock);
   }
 
   async create(dto: CreateWorkBlockDto) {
-    const startedAt = this.parseDate(dto.startedAt, 'startedAt');
-    const endedAt = this.parseDate(dto.endedAt, 'endedAt');
-    this.assertValidRange(startedAt, endedAt);
+    const segments = this.normalizeSegments(
+      dto.segments ?? [{ startedAt: dto.startedAt, endedAt: dto.endedAt }],
+    );
+    const startedAt = new Date(segments[0].startedAt);
+    const endedAt = new Date(segments[segments.length - 1].endedAt);
 
     const tagIds = this.uniqueTagIds(dto.tagIds);
     await this.assertTagsExist(tagIds);
 
-    return this.prisma.workBlock.create({
+    const block = await this.prisma.workBlock.create({
       data: {
         ...(dto.id ? { id: dto.id } : {}),
         title: this.normalizeRequiredText(dto.title, 'title'),
         notes: this.normalizeOptionalText(dto.notes),
         startedAt,
         endedAt,
+        segments,
+        groupId: dto.groupId ?? null,
         tags: {
           connect: tagIds.map((id) => ({ id })),
         },
       },
       include: includeTags,
     });
+    return this.normalizeBlock(block);
   }
 
   async update(id: string, dto: UpdateWorkBlockDto) {
     const current = await this.findOne(id);
-    const startedAt = dto.startedAt
-      ? this.parseDate(dto.startedAt, 'startedAt')
-      : current.startedAt;
-    const endedAt = dto.endedAt ? this.parseDate(dto.endedAt, 'endedAt') : current.endedAt;
-    this.assertValidRange(startedAt, endedAt);
+    const changingTimes =
+      dto.startedAt !== undefined || dto.endedAt !== undefined;
+    if (!dto.segments && changingTimes && current.segments.length !== 1) {
+      throw new BadRequestException(
+        'Cannot update endpoints of a multi-segment work block.',
+      );
+    }
+    const segments = dto.segments
+      ? this.normalizeSegments(dto.segments)
+      : changingTimes
+        ? this.normalizeSegments([
+            {
+              startedAt: dto.startedAt ?? current.segments[0].startedAt,
+              endedAt: dto.endedAt ?? current.segments[0].endedAt,
+            },
+          ])
+        : current.segments;
+    const startedAt = new Date(segments[0].startedAt);
+    const endedAt = new Date(segments[segments.length - 1].endedAt);
 
-    const tagIds = dto.tagIds === undefined ? undefined : this.uniqueTagIds(dto.tagIds);
+    const tagIds =
+      dto.tagIds === undefined ? undefined : this.uniqueTagIds(dto.tagIds);
     if (tagIds) {
       await this.assertTagsExist(tagIds);
     }
 
-    return this.prisma.workBlock.update({
+    const block = await this.prisma.workBlock.update({
       where: { id },
       data: {
-        ...(dto.title !== undefined ? { title: this.normalizeRequiredText(dto.title, 'title') } : {}),
-        ...(dto.notes !== undefined ? { notes: this.normalizeOptionalText(dto.notes) } : {}),
-        ...(dto.startedAt !== undefined ? { startedAt } : {}),
-        ...(dto.endedAt !== undefined ? { endedAt } : {}),
-        ...(tagIds !== undefined ? { tags: { set: tagIds.map((tagId) => ({ id: tagId })) } } : {}),
+        ...(dto.title !== undefined
+          ? { title: this.normalizeRequiredText(dto.title, 'title') }
+          : {}),
+        ...(dto.notes !== undefined
+          ? { notes: this.normalizeOptionalText(dto.notes) }
+          : {}),
+        ...(dto.segments !== undefined || changingTimes
+          ? { startedAt, endedAt, segments }
+          : {}),
+        ...(dto.groupId !== undefined ? { groupId: dto.groupId } : {}),
+        ...(tagIds !== undefined
+          ? { tags: { set: tagIds.map((tagId) => ({ id: tagId })) } }
+          : {}),
       },
       include: includeTags,
     });
+    return this.normalizeBlock(block);
   }
 
   async remove(id: string) {
     await this.findOne(id);
     await this.prisma.workBlock.delete({ where: { id } });
     return { id };
+  }
+
+  private normalizeSegments(input: { startedAt?: string; endedAt?: string }[]) {
+    if (!input.length)
+      throw new BadRequestException('At least one segment is required.');
+    const segments = input
+      .map((segment) => {
+        if (!segment.startedAt || !segment.endedAt)
+          throw new BadRequestException('Segment endpoints are required.');
+        const start = this.parseDate(segment.startedAt, 'startedAt');
+        const end = this.parseDate(segment.endedAt, 'endedAt');
+        this.assertValidRange(start, end);
+        return { startedAt: start.toISOString(), endedAt: end.toISOString() };
+      })
+      .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    for (let i = 1; i < segments.length; i++) {
+      if (segments[i].startedAt < segments[i - 1].endedAt)
+        throw new BadRequestException('Segments cannot overlap.');
+    }
+    return segments;
+  }
+
+  private normalizeBlock<
+    T extends { segments: unknown; startedAt: Date; endedAt: Date },
+  >(block: T) {
+    const segments = Array.isArray(block.segments)
+      ? (block.segments as { startedAt: string; endedAt: string }[])
+      : [
+          {
+            startedAt: block.startedAt.toISOString(),
+            endedAt: block.endedAt.toISOString(),
+          },
+        ];
+    return { ...block, segments };
   }
 
   private buildRangeFilter(fromDate?: Date, toDate?: Date) {
@@ -148,7 +224,7 @@ export class WorkBlocksService {
   }
 
   private normalizeOptionalText(value?: string): string | null {
-    if (value === undefined) {
+    if (value == null) {
       return null;
     }
 

@@ -1,7 +1,17 @@
 import { Type } from 'class-transformer';
-import { IsArray, IsISO8601, IsIn, IsObject, IsOptional, IsString, IsUUID, ValidateNested } from 'class-validator';
+import {
+  IsArray,
+  IsBoolean,
+  IsISO8601,
+  IsIn,
+  IsObject,
+  IsOptional,
+  IsString,
+  IsUUID,
+  ValidateNested,
+} from 'class-validator';
 
-export const syncEntities = ['tag', 'workBlock'] as const;
+export const syncEntities = ['tag', 'workBlock', 'workBlockBatch'] as const;
 export const syncActions = ['create', 'update', 'delete'] as const;
 
 export type SyncEntity = (typeof syncEntities)[number];
@@ -30,6 +40,10 @@ export class SyncOperationDto {
 }
 
 export class SyncRequestDto {
+  @IsOptional()
+  @IsBoolean()
+  strictOrder?: boolean;
+
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => SyncOperationDto)
