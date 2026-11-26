@@ -123,6 +123,7 @@ function App() {
             {viewMode === 'calendar' ? (
               <CalendarPage
                 events={calendarEvents}
+                trackingNow={tracking.session?.openStartedAt ? tracking.nowTick : null}
                 onSelect={(selection) => void workBlockEditor.handleCalendarSelect(selection)}
                 onEventDrop={(eventDrop) => void workBlockEditor.handleEventDrop(eventDrop)}
                 onEventResize={(eventResize) => void workBlockEditor.handleEventResize(eventResize)}

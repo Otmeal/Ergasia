@@ -53,8 +53,16 @@ export function useTimeTracking(workspace: WorkspaceData) {
   const openStartedAt = session?.openStartedAt ?? null
   useEffect(() => {
     if (!openStartedAt) return
-    const id = window.setInterval(() => setNowTick(Date.now()), 1000)
-    return () => window.clearInterval(id)
+    const updateNow = () => setNowTick(Date.now())
+    const handleVisibilityChange = () => {
+      if (!document.hidden) updateNow()
+    }
+    const id = window.setInterval(updateNow, 1000)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      window.clearInterval(id)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
   }, [openStartedAt])
 
   const enqueue = useCallback(<Result,>(operation: () => Promise<Result>): Promise<Result | undefined> => {

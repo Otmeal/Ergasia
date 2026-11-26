@@ -55,6 +55,32 @@
   color: var(--text-strong) !important;
 }
 
+.calendar-now-indicator {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.calendar-now-line,
+.calendar-now-arrow {
+  position: absolute;
+  top: var(--calendar-now-top);
+}
+
+.calendar-now-line {
+  height: 1px;
+  background: var(--fc-now-indicator-color);
+}
+
+.calendar-now-arrow {
+  border: solid transparent;
+  border-width: 5px 0 5px 6px;
+  border-left-color: var(--fc-now-indicator-color);
+  transform: translateY(-50%);
+}
+
 @media (max-width: 720px) {
   .calendar-wrap {
     padding: 8px;

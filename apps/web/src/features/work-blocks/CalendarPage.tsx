@@ -5,12 +5,14 @@ import interactionPlugin, { type EventResizeDoneArg } from '@fullcalendar/intera
 import timeGridPlugin from '@fullcalendar/timegrid'
 import zhTwLocale from '@fullcalendar/core/locales/zh-tw'
 import type { DateSelectArg, EventClickArg, EventDropArg, EventInput, EventMountArg } from '@fullcalendar/core'
+import { useCalendarNowIndicator } from './useCalendarNowIndicator'
 import { useCalendarZoom } from './useCalendarZoom'
 
 const slotMinutes = 5
 
 type CalendarPageProps = {
   events: EventInput[]
+  trackingNow: number | null
   onSelect: (selection: DateSelectArg) => void
   onEventDrop: (eventDrop: EventDropArg) => void
   onEventResize: (eventResize: EventResizeDoneArg) => void
@@ -20,6 +22,7 @@ type CalendarPageProps = {
 
 export function CalendarPage({
   events,
+  trackingNow,
   onSelect,
   onEventDrop,
   onEventResize,
@@ -28,6 +31,7 @@ export function CalendarPage({
 }: CalendarPageProps) {
   const calendarRef = useRef<FullCalendar>(null)
   const { wrapRef, isReady, slotHeightPx, slotLabelInterval } = useCalendarZoom(calendarRef, slotMinutes)
+  const updateNowIndicator = useCalendarNowIndicator(wrapRef, isReady, slotMinutes, trackingNow)
 
   return (
     <div
@@ -40,6 +44,7 @@ export function CalendarPage({
           ref={calendarRef}
           allDaySlot={false}
           buttonText={{ today: '今天', week: '週', day: '日' }}
+          datesSet={updateNowIndicator}
           editable
           eventClick={onEventClick}
           eventDidMount={onEventDidMount}
@@ -54,7 +59,6 @@ export function CalendarPage({
           height="100%"
           initialView="timeGridWeek"
           locale={zhTwLocale}
-          nowIndicator
           plugins={[timeGridPlugin, interactionPlugin]}
           scrollTimeReset={false}
           select={onSelect}
