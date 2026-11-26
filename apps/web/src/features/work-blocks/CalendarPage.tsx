@@ -49,6 +49,7 @@ export function CalendarPage({
           eventClick={onEventClick}
           eventDidMount={onEventDidMount}
           eventDrop={onEventDrop}
+          eventMinHeight={0}
           eventResize={onEventResize}
           events={events}
           headerToolbar={{

@@ -43,16 +43,40 @@
   font-weight: 700;
 }
 
-.fc-event {
+.fc .fc-timegrid-event {
   border-radius: 6px;
-  padding: 2px 4px;
+  border-block-width: 0;
+  margin-bottom: 0;
 }
 
-.fc-event.tracking-event {
-  border-style: dotted !important;
-  border-width: 2px !important;
-  background-color: rgba(139, 92, 246, 0.16) !important;
-  color: var(--text-strong) !important;
+.fc .fc-timegrid-event .fc-event-main {
+  position: absolute;
+  inset: 0;
+  height: auto;
+  padding: 2px 4px;
+  overflow: hidden;
+}
+
+.fc .fc-timegrid-event.tracking-event {
+  border-width: 0;
+  background-color: rgba(139, 92, 246, 0.16);
+  color: var(--text-strong);
+  overflow: hidden;
+}
+
+.fc .fc-timegrid-event.tracking-event .fc-event-main::before {
+  position: absolute;
+  inset: 0;
+  border: 2px dotted;
+  border-color: inherit;
+  border-radius: inherit;
+  content: '';
+  pointer-events: none;
+}
+
+.fc .fc-timegrid-event.tracking-event .fc-event-main {
+  border-color: inherit;
+  border-radius: inherit;
 }
 
 .calendar-now-indicator {
