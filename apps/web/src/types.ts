@@ -15,9 +15,29 @@ export type WorkBlock = {
   notes: string | null
   startedAt: string
   endedAt: string
+  groupId: string | null
+  segments: TimeSegment[]
   tags: Tag[]
   createdAt: string
   updatedAt: string
+}
+
+export type TimeSegment = { startedAt: string; endedAt: string }
+
+export type WorkBlockGroup = {
+  id: string
+  title: string
+  notes: string | null
+  tags: Tag[]
+  createdAt: string
+  updatedAt: string
+}
+
+export type WorkBlockGroupPayload = {
+  id?: string
+  title: string
+  notes?: string
+  tagIds?: string[]
 }
 
 export type WorkBlockPayload = {
@@ -27,6 +47,8 @@ export type WorkBlockPayload = {
   startedAt: string
   endedAt: string
   tagIds?: string[]
+  groupId?: string | null
+  segments?: TimeSegment[]
 }
 
 export type TagPayload = {
@@ -35,7 +57,14 @@ export type TagPayload = {
   color: string
 }
 
-export type SyncEntity = 'tag' | 'workBlock'
+export type WorkBlockChange = {
+  entity: 'workBlock' | 'workBlockGroup'
+  action: SyncAction
+  recordId: string
+  payload?: SyncPayload
+}
+
+export type SyncEntity = 'tag' | 'workBlock' | 'workBlockBatch'
 
 export type SyncAction = 'create' | 'update' | 'delete'
 
@@ -48,6 +77,7 @@ export type SyncOperation = {
   recordId: string
   payload?: SyncPayload
   queuedAt: string
+  sequence?: number
 }
 
 export type SyncOperationResult = {
@@ -62,6 +92,7 @@ export type SyncOperationResult = {
 export type SyncResponse = {
   results: SyncOperationResult[]
   workBlocks: WorkBlock[]
+  workBlockGroups: WorkBlockGroup[]
   tags: Tag[]
   serverTime: string
 }

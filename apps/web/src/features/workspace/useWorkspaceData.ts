@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
+  assignLocalWorkBlockGroup,
   createLocalTag,
   createLocalWorkBlock,
+  createLocalWorkBlockGroup,
   deleteLocalTag,
   deleteLocalWorkBlock,
   loadLocalData,
+  mergeLocalWorkBlocks,
+  splitLocalWorkBlock,
   syncLocalData,
   updateLocalTag,
   updateLocalWorkBlock,
+  updateLocalWorkBlockGroup,
   type LocalDataSnapshot,
 } from '../../localData'
-import type { Tag, TagPayload, WorkBlock, WorkBlockPayload } from '../../types'
+import type { Tag, TagPayload, WorkBlock, WorkBlockGroup, WorkBlockGroupPayload, WorkBlockPayload } from '../../types'
 import { formatPendingStatus, formatSyncOutcome, getErrorMessage } from '../../utils/presentation'
 
 export type WorkspaceData = {
   workBlocks: WorkBlock[]
+  workBlockGroups: WorkBlockGroup[]
   tags: Tag[]
   status: string
   isSaving: boolean
@@ -24,6 +30,11 @@ export type WorkspaceData = {
   createWorkBlock: (payload: WorkBlockPayload) => Promise<WorkBlock>
   updateWorkBlock: (id: string, payload: Partial<WorkBlockPayload>) => Promise<WorkBlock>
   deleteWorkBlock: (id: string) => Promise<void>
+  createWorkBlockGroup: (ids: string[], payload: WorkBlockGroupPayload) => Promise<void>
+  updateWorkBlockGroup: (id: string, payload: Partial<WorkBlockGroupPayload>) => Promise<void>
+  assignWorkBlockGroup: (ids: string[], groupId: string) => Promise<void>
+  mergeWorkBlocks: (ids: string[]) => Promise<void>
+  splitWorkBlock: (id: string, boundary: number) => Promise<WorkBlock>
   createTag: (payload: TagPayload) => Promise<Tag>
   updateTag: (id: string, payload: Partial<TagPayload>) => Promise<Tag>
   deleteTag: (id: string) => Promise<void>
@@ -31,12 +42,14 @@ export type WorkspaceData = {
 
 export function useWorkspaceData(): WorkspaceData {
   const [workBlocks, setWorkBlocks] = useState<WorkBlock[]>([])
+  const [workBlockGroups, setWorkBlockGroups] = useState<WorkBlockGroup[]>([])
   const [tags, setTags] = useState<Tag[]>([])
   const [status, setStatus] = useState('正在載入。')
   const [isSaving, setIsSaving] = useState(false)
 
   const applySnapshot = useCallback((snapshot: LocalDataSnapshot) => {
     setWorkBlocks(snapshot.workBlocks)
+    setWorkBlockGroups(snapshot.workBlockGroups)
     setTags(snapshot.tags)
   }, [])
 
@@ -123,6 +136,11 @@ export function useWorkspaceData(): WorkspaceData {
     (id: string) => performMutation(() => deleteLocalWorkBlock(id)),
     [performMutation],
   )
+  async function saveGroupChange<Result>(action: () => Promise<Result>): Promise<Result> {
+    const result = await performMutation(action)
+    void runSync()
+    return result
+  }
   const createTag = useCallback(
     (payload: TagPayload) => performMutation(() => createLocalTag(payload)),
     [performMutation],
@@ -138,6 +156,7 @@ export function useWorkspaceData(): WorkspaceData {
 
   return {
     workBlocks,
+    workBlockGroups,
     tags,
     status,
     isSaving,
@@ -147,6 +166,11 @@ export function useWorkspaceData(): WorkspaceData {
     createWorkBlock,
     updateWorkBlock,
     deleteWorkBlock,
+    createWorkBlockGroup: async (ids, payload) => { await saveGroupChange(() => createLocalWorkBlockGroup(ids, payload)) },
+    updateWorkBlockGroup: (id, payload) => saveGroupChange(() => updateLocalWorkBlockGroup(id, payload)),
+    assignWorkBlockGroup: (ids, groupId) => saveGroupChange(() => assignLocalWorkBlockGroup(ids, groupId)),
+    mergeWorkBlocks: async (ids) => { await saveGroupChange(() => mergeLocalWorkBlocks(ids)) },
+    splitWorkBlock: (id, boundary) => saveGroupChange(() => splitLocalWorkBlock(id, boundary)),
     createTag,
     updateTag,
     deleteTag,

@@ -26,7 +26,8 @@ export function formatSyncOutcome(outcome: SyncOutcome): string {
   }
 
   if (outcome.status === 'failed') {
-    return `同步失敗：${outcome.failedCount} 筆失敗，${outcome.pendingCount} 筆待同步。`
+    const base = `同步失敗：${outcome.failedCount} 筆失敗，${outcome.pendingCount} 筆待同步。`
+    return outcome.error ? `${base}（${outcome.error}）` : base
   }
 
   return formatPendingStatus(outcome.pendingCount)

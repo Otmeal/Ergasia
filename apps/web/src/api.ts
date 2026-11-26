@@ -117,7 +117,12 @@ export function deleteTag(id: string) {
 export function syncOperations(operations: SyncOperation[]) {
   return request<SyncResponse>('/sync', {
     method: 'POST',
-    body: JSON.stringify({ operations }),
+    body: JSON.stringify({
+      operations: operations.map(({ operationId, entity, action, recordId, payload, queuedAt }) =>
+        ({ operationId, entity, action, recordId, payload, queuedAt }),
+      ),
+      strictOrder: true,
+    }),
   })
 }
 
