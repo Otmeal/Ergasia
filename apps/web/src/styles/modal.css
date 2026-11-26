@@ -86,3 +86,28 @@
 .context-menu button.danger:hover {
   background: var(--danger-soft);
 }
+
+.work-block-segments {
+  display: grid;
+  gap: 0.65rem;
+  margin: 0;
+  padding: 0.65rem 0.75rem 0.75rem;
+}
+
+.work-block-segment {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
+}
+
+.work-block-segment label {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.work-block-duration {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}

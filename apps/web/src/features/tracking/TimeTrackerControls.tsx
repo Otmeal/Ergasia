@@ -29,7 +29,7 @@ export function TimeTrackerControls({
       <TitleSuggestInput
         wrapperClassName="track-title-suggest"
         inputClassName="track-title-field"
-        placeholder={tracking.trackingStartedAt ? '追蹤中的標題' : '準備追蹤的標題'}
+        placeholder={tracking.session ? '追蹤中的標題' : '準備追蹤的標題'}
         ariaLabel="追蹤標題"
         value={tracking.trackingDraft.title}
         onChange={tracking.updateTrackingTitle}
@@ -77,14 +77,9 @@ export function TimeTrackerControls({
         type="text"
         inputMode="numeric"
         aria-label="已追蹤時間"
-        value={
-          tracking.elapsedEditing
-            ? tracking.elapsedDraft
-            : tracking.trackingStartedAt
-              ? formatElapsed(tracking.trackingElapsedMs)
-              : '00:00:00'
-        }
-        disabled={!tracking.trackingStartedAt}
+        value={tracking.elapsedDraft ?? formatElapsed(tracking.trackingElapsedMs)}
+        disabled={!tracking.session || tracking.isBusy}
+        readOnly={!tracking.elapsedEditable}
         onFocus={tracking.beginEditElapsed}
         onChange={(event) => tracking.setElapsedDraft(event.target.value)}
         onBlur={tracking.commitElapsed}
@@ -96,11 +91,12 @@ export function TimeTrackerControls({
           }
         }}
       />
-      {tracking.trackingStartedAt ? (
+      {tracking.session ? (
         <button
           type="button"
           className="icon-button"
           aria-label={tracking.isPaused ? '繼續計時' : '暫停計時'}
+          disabled={tracking.isBusy}
           onClick={() => {
             if (tracking.isPaused) {
               void tracking.resumeTracking()
@@ -112,13 +108,18 @@ export function TimeTrackerControls({
           {tracking.isPaused ? '▶' : '⏸'}
         </button>
       ) : null}
+      {tracking.isPaused ? (
+        <button type="button" className="icon-button track-new-block" disabled={tracking.isBusy} onClick={() => void tracking.resumeTracking(true)}>
+          在同組開新區塊
+        </button>
+      ) : null}
       <button
         type="button"
-        className={tracking.trackingStartedAt ? 'danger-action' : 'primary-action'}
-        disabled={isSaving}
+        className={tracking.session ? 'danger-action' : 'primary-action'}
+        disabled={isSaving || tracking.isBusy}
         onClick={onToggle}
       >
-        {tracking.trackingStartedAt ? '停止追蹤' : '開始追蹤時間'}
+        {tracking.session ? '停止追蹤' : '開始追蹤時間'}
       </button>
     </div>
   )

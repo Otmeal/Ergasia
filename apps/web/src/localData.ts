@@ -345,12 +345,6 @@ export async function setMetadata<T>(key: string, value: T): Promise<void> {
   }, ['metadata'])
 }
 
-export async function removeMetadata(key: string): Promise<void> {
-  await withStores('readwrite', (transaction) => {
-    transaction.objectStore('metadata').delete(key)
-  }, ['metadata'])
-}
-
 async function performSync(): Promise<SyncOutcome> {
   const before = await withStores('readonly', readRawSnapshot)
   try {

@@ -1,0 +1,11 @@
+.block-selection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .75rem 0; }
+.group-link { display: block; border: 0; background: none; color: var(--muted, #777); cursor: pointer; padding: 0; font-size: .8em; }
+.work-block-groups { display: grid; gap: 1rem; }
+.work-block-group { padding: 1rem; }
+.group-card-heading { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.group-card-heading h2 { margin: 0; }
+.group-edit-form { display: grid; gap: .75rem; }
+.group-edit-form textarea { width: 100%; }
+.group-members { padding-left: 1.25rem; }
+.group-members li { margin: .4rem 0; }
+.group-error { color: #b42318; }

@@ -2,19 +2,21 @@ import { useState } from 'react'
 import type { FormEvent, MouseEvent } from 'react'
 import { TitleSuggestInput } from '../../components/TitleSuggestInput'
 import { MarkdownPreview } from '../../markdown'
-import type { Tag, WorkBlock } from '../../types'
-import { formatElapsed, parseElapsed, toDateTimeLocal } from '../../utils/dateTime'
+import type { Tag, TimeSegment, WorkBlock } from '../../types'
+import { formatElapsed, parseElapsed, segmentsDurationMs } from '../../utils/dateTime'
 import type { BlockForm } from './types'
 
 type WorkBlockEditorModalProps = {
   blockForm: BlockForm
   isSaving: boolean
   isTracking: boolean
+  trackingNow: number
   selectedBlock: WorkBlock | null
   tags: Tag[]
   workBlocks: WorkBlock[]
   onClose: () => void
   onDelete: () => void
+  onSplit: (boundary: number) => void
   onSubmit: (event: FormEvent<HTMLFormElement>) => void
   onTagToggle: (tagId: string) => void
   onUpdate: <Key extends keyof BlockForm>(key: Key, value: BlockForm[Key]) => void
@@ -24,11 +26,13 @@ export function WorkBlockEditorModal({
   blockForm,
   isSaving,
   isTracking,
+  trackingNow,
   selectedBlock,
   tags,
   workBlocks,
   onClose,
   onDelete,
+  onSplit,
   onSubmit,
   onTagToggle,
   onUpdate,
@@ -38,30 +42,33 @@ export function WorkBlockEditorModal({
   const [tagPickerOpen, setTagPickerOpen] = useState(false)
   const [notesPreview, setNotesPreview] = useState(false)
   const [durationDraft, setDurationDraft] = useState<string | null>(null)
-  const durationMs = Math.max(
-    0,
-    new Date(blockForm.endedAt).getTime() - new Date(blockForm.startedAt).getTime(),
-  )
+  const closedSegments = blockForm.segments ?? [{ startedAt: blockForm.startedAt, endedAt: blockForm.endedAt }]
+  const runningMs = blockForm.openStartedAt ? Math.max(0, trackingNow - Date.parse(blockForm.openStartedAt)) : 0
+  const durationMs = segmentsDurationMs(closedSegments) + (Number.isFinite(runningMs) ? runningMs : 0)
+  const durationEditable = !isTracking && closedSegments.length === 1
+  const canSplit = Boolean(selectedBlock
+    && selectedBlock.title === blockForm.title
+    && (selectedBlock.notes ?? '') === blockForm.notes
+    && JSON.stringify(selectedBlock.segments) === JSON.stringify(blockForm.segments)
+    && JSON.stringify(selectedBlock.tags.map((tag) => tag.id)) === JSON.stringify(blockForm.tagIds))
+
+  function updateSegment(index: number, key: keyof TimeSegment, value: string) {
+    if (!blockForm.segments) {
+      onUpdate(key, value)
+      return
+    }
+    onUpdate('segments', closedSegments.map((segment, itemIndex) =>
+      itemIndex === index ? { ...segment, [key]: value } : segment,
+    ))
+  }
 
   function commitDuration() {
-    if (durationDraft === null) {
-      return
-    }
-
+    if (durationDraft === null) return
     const ms = parseElapsed(durationDraft)
     setDurationDraft(null)
-
-    if (ms === null) {
-      return
-    }
-
-    if (isTracking) {
-      const end = new Date(blockForm.endedAt).getTime()
-      onUpdate('startedAt', toDateTimeLocal(new Date(end - ms)))
-    } else {
-      const start = new Date(blockForm.startedAt).getTime()
-      onUpdate('endedAt', toDateTimeLocal(new Date(start + ms)))
-    }
+    if (ms === null || !durationEditable) return
+    const end = new Date(Date.parse(closedSegments[0].startedAt) + ms)
+    if (Number.isFinite(end.getTime())) updateSegment(0, 'endedAt', end.toISOString())
   }
 
   function handleOverlayMouseDown(event: MouseEvent<HTMLDivElement>) {
@@ -140,50 +147,79 @@ export function WorkBlockEditorModal({
             </fieldset>
           ) : null}
 
-          <div className="time-row">
-            <input
-              required
-              type="time"
-              aria-label="開始"
-              value={blockForm.startedAt.slice(11, 16)}
-              onChange={(event) =>
-                onUpdate('startedAt', `${blockForm.startedAt.slice(0, 10)}T${event.target.value}`)
-              }
-            />
-            <span className="time-arrow" aria-hidden="true">
-              →
-            </span>
-            {isTracking ? (
-              <span className="time-tracking">追蹤中…</span>
-            ) : (
+          <fieldset className="work-block-segments">
+            <legend>計時片段</legend>
+            {closedSegments.map((segment, index) => (
+              <div className="work-block-segment" key={index}>
+                <label>開始
+                  <input
+                    required
+                    type="datetime-local"
+                    step="1"
+                    aria-label={`片段 ${index + 1} 開始`}
+                    value={dateTimeInput(segment.startedAt)}
+                    onChange={(event) => updateSegment(index, 'startedAt', event.target.value)}
+                  />
+                </label>
+                <label>結束
+                  <input
+                    required
+                    type="datetime-local"
+                    step="1"
+                    aria-label={`片段 ${index + 1} 結束`}
+                    value={dateTimeInput(segment.endedAt)}
+                    onChange={(event) => updateSegment(index, 'endedAt', event.target.value)}
+                  />
+                </label>
+                {selectedBlock && index < closedSegments.length - 1 ? (
+                  <button
+                    type="button"
+                    className="link-button"
+                    disabled={isSaving || !canSplit}
+                    title={canSplit ? undefined : '請先儲存變更'}
+                    onClick={() => onSplit(index + 1)}
+                  >
+                    從此拆分
+                  </button>
+                ) : null}
+              </div>
+            ))}
+            {blockForm.openStartedAt !== null && blockForm.openStartedAt !== undefined ? (
+              <div className="work-block-segment">
+                <label>目前片段開始
+                  <input
+                    required
+                    type="datetime-local"
+                    step="1"
+                    value={dateTimeInput(blockForm.openStartedAt)}
+                    onChange={(event) => onUpdate('openStartedAt', event.target.value)}
+                  />
+                </label>
+                <span className="time-tracking">追蹤中…</span>
+              </div>
+            ) : null}
+            <label className="work-block-duration">工時
               <input
-                required
-                type="time"
-                aria-label="結束"
-                value={blockForm.endedAt.slice(11, 16)}
-                onChange={(event) =>
-                  onUpdate('endedAt', `${blockForm.endedAt.slice(0, 10)}T${event.target.value}`)
-                }
+                className="time-duration-field"
+                type="text"
+                inputMode="numeric"
+                aria-label="總時間"
+                readOnly={!durationEditable}
+                value={durationDraft ?? formatElapsed(durationMs)}
+                onFocus={() => { if (durationEditable) setDurationDraft(formatElapsed(durationMs)) }}
+                onChange={(event) => setDurationDraft(event.target.value)}
+                onBlur={commitDuration}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    event.currentTarget.blur()
+                  } else if (event.key === 'Escape') {
+                    setDurationDraft(null)
+                  }
+                }}
               />
-            )}
-            <input
-              className="time-duration-field"
-              type="text"
-              inputMode="numeric"
-              aria-label="總時間"
-              value={durationDraft ?? formatElapsed(durationMs)}
-              onFocus={() => setDurationDraft(formatElapsed(durationMs))}
-              onChange={(event) => setDurationDraft(event.target.value)}
-              onBlur={commitDuration}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.currentTarget.blur()
-                } else if (event.key === 'Escape') {
-                  setDurationDraft(null)
-                }
-              }}
-            />
-          </div>
+            </label>
+          </fieldset>
 
           <div className="notes-section">
             <div className="notes-header">
@@ -227,4 +263,10 @@ export function WorkBlockEditorModal({
       </div>
     </div>
   )
+}
+
+function dateTimeInput(value: string): string {
+  if (!value.endsWith('Z')) return value
+  const date = new Date(value)
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19)
 }

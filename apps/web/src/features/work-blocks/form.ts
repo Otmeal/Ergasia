@@ -1,4 +1,5 @@
 import type { WorkBlock, WorkBlockPayload } from '../../types'
+import { normalizeTimeSegments } from '../../localData'
 import { addMinutes, roundToNextQuarter, toDateTimeLocal } from '../../utils/dateTime'
 import type { BlockForm } from './types'
 
@@ -22,11 +23,24 @@ export function blockToForm(block: WorkBlock): BlockForm {
     startedAt: toDateTimeLocal(new Date(block.startedAt)),
     endedAt: toDateTimeLocal(new Date(block.endedAt)),
     tagIds: block.tags.map((tag) => tag.id),
+    segments: block.segments,
   }
 }
 
 export function formToPayload(form: BlockForm): WorkBlockPayload {
   const title = form.title.trim()
+  const segments = form.segments ? normalizeTimeSegments(form.segments) : undefined
+  if (segments) {
+    if (!title) throw new Error('標題不可為空。')
+    return {
+      title,
+      notes: form.notes,
+      startedAt: segments[0].startedAt,
+      endedAt: segments[segments.length - 1].endedAt,
+      tagIds: form.tagIds,
+      segments,
+    }
+  }
   const startedAt = new Date(form.startedAt)
   const endedAt = new Date(form.endedAt)
 

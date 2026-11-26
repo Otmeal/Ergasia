@@ -1,6 +1,7 @@
 .track-controls {
   display: flex;
   flex: 1 1 auto;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 10px;
@@ -35,6 +36,12 @@
   min-width: 36px;
   padding: 0 8px;
   font-size: 14px;
+}
+
+.track-controls .track-new-block {
+  width: auto;
+  padding: 0 8px;
+  white-space: nowrap;
 }
 
 .track-tag-count {

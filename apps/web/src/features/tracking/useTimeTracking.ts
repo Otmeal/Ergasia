@@ -1,300 +1,292 @@
-import { useCallback, useEffect, useState } from 'react'
-import { removeMetadata, setMetadata } from '../../localData'
-import type { WorkBlock } from '../../types'
-import { addMinutes, formatElapsed, parseElapsed } from '../../utils/dateTime'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { commitLocalTracking, normalizeTimeSegments, setMetadata } from '../../localData'
+import type { TimeSegment, WorkBlock, WorkBlockPayload } from '../../types'
+import { formatElapsed, parseElapsed, segmentsDurationMs } from '../../utils/dateTime'
 import { getErrorMessage } from '../../utils/presentation'
-import type { WorkspaceData } from '../workspace/useWorkspaceData'
-import {
-  defaultTrackingDraft,
-  readTrackingState,
-  trackingDraftKey,
-  trackingPausedElapsedKey,
-  trackingStorageKey,
-} from './storage'
-import type { TrackingDraft } from './types'
 import type { BlockForm } from '../work-blocks/types'
+import type { WorkspaceData } from '../workspace/useWorkspaceData'
+import { defaultTrackingDraft, readTrackingState, trackingDraftKey, trackingSessionKey } from './storage'
+import { shouldOpenNextBlock, trackingSegmentsAt } from './timing'
+import type { TrackingDraft, TrackingSession } from './types'
 
-export type TimeTracking = {
-  trackingStartedAt: Date | null
-  trackingDraft: TrackingDraft
-  isPaused: boolean
-  trackingElapsedMs: number
-  elapsedEditing: boolean
-  elapsedDraft: string
-  trackingTagPickerOpen: boolean
-  setElapsedDraft: (value: string) => void
-  setTrackingTagPickerOpen: (open: boolean | ((current: boolean) => boolean)) => void
-  cancelEditElapsed: () => void
-  updateTrackingTitle: (title: string) => void
-  applyTitleSuggestion: (title: string, tagIds: string[]) => void
-  toggleTrackingTag: (tagId: string) => void
-  beginEditElapsed: () => void
-  commitElapsed: () => void
-  toggleTimeTrack: () => Promise<WorkBlock | null>
-  startTracking: (title: string, tagIds: string[]) => Promise<void>
-  commitTrackingEdit: (form: BlockForm) => boolean
-  pauseTracking: () => Promise<void>
-  resumeTracking: () => Promise<void>
-}
+const unnamed = '未命名時間區塊'
+type CommitOptions = Parameters<typeof commitLocalTracking>[3]
 
-export function useTimeTracking(workspace: WorkspaceData): TimeTracking {
-  const [trackingStartedAt, setTrackingStartedAt] = useState<Date | null>(null)
+export function useTimeTracking(workspace: WorkspaceData) {
+  const [session, setSession] = useState<TrackingSession | null>(null)
+  const [ready, setReady] = useState(false)
+  const [transitioning, setTransitioning] = useState(false)
   const [nowTick, setNowTick] = useState(() => Date.now())
-  const [pausedElapsedMs, setPausedElapsedMs] = useState<number | null>(null)
-  const [elapsedEditing, setElapsedEditing] = useState(false)
-  const [elapsedDraft, setElapsedDraft] = useState('')
-  const [trackingDraft, setTrackingDraft] = useState<TrackingDraft>(() => ({ ...defaultTrackingDraft }))
+  const [elapsedDraft, setElapsedDraft] = useState<string | null>(null)
+  const [trackingDraft, setTrackingDraft] = useState<TrackingDraft>(defaultTrackingDraft)
   const [trackingTagPickerOpen, setTrackingTagPickerOpen] = useState(false)
+  const sessionRef = useRef<TrackingSession | null>(null)
+  const draftRef = useRef(defaultTrackingDraft)
+  const queue = useRef<Promise<unknown>>(Promise.resolve())
+  const transitionRef = useRef(false)
+  const { refreshData, runSync, setStatus } = workspace
 
-  const { createWorkBlock, runSync, setStatus } = workspace
+  const applyDraft = useCallback((draft: TrackingDraft) => {
+    draftRef.current = draft
+    setTrackingDraft(draft)
+  }, [])
+
+  const applySession = useCallback((current: TrackingSession | null) => {
+    sessionRef.current = current
+    setSession(current)
+    setNowTick(Date.now())
+  }, [])
 
   useEffect(() => {
     let cancelled = false
+    void readTrackingState().then(({ session: current, draft }) => {
+      if (cancelled) return
+      applySession(current)
+      applyDraft(draft)
+      setReady(true)
+    }).catch((error: unknown) => {
+      if (!cancelled) setStatus(getErrorMessage(error))
+    })
+    return () => { cancelled = true }
+  }, [applyDraft, applySession, setStatus])
 
-    void readTrackingState()
-      .then((tracking) => {
-        if (cancelled) {
-          return
-        }
+  const openStartedAt = session?.openStartedAt ?? null
+  useEffect(() => {
+    if (!openStartedAt) return
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [openStartedAt])
 
-        setTrackingStartedAt(tracking.startedAt)
-        setTrackingDraft(tracking.draft)
-        setPausedElapsedMs(tracking.pausedElapsedMs)
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setStatus(getErrorMessage(error))
-        }
-      })
-
-    return () => {
-      cancelled = true
-    }
+  const enqueue = useCallback(<Result,>(operation: () => Promise<Result>): Promise<Result | undefined> => {
+    const result = queue.current.then(operation).catch((error: unknown) => {
+      setStatus(getErrorMessage(error))
+      return undefined
+    })
+    queue.current = result
+    return result
   }, [setStatus])
 
-  const isPaused = pausedElapsedMs !== null
-  const trackingElapsedMs = trackingStartedAt
-    ? pausedElapsedMs ?? nowTick - trackingStartedAt.getTime()
-    : 0
+  function transition<Result>(operation: () => Promise<Result>): Promise<Result | undefined> {
+    if (!ready || transitionRef.current) return Promise.resolve(undefined)
+    transitionRef.current = true
+    setTransitioning(true)
+    return enqueue(operation).finally(() => {
+      transitionRef.current = false
+      setTransitioning(false)
+    })
+  }
 
-  const currentElapsedMs = useCallback(
-    () => (trackingStartedAt ? pausedElapsedMs ?? Math.max(0, Date.now() - trackingStartedAt.getTime()) : 0),
-    [pausedElapsedMs, trackingStartedAt],
-  )
-
-  useEffect(() => {
-    if (!trackingStartedAt || isPaused) {
-      return
-    }
-
-    setNowTick(Date.now())
-    const id = window.setInterval(() => setNowTick(Date.now()), 1000)
-
-    return () => window.clearInterval(id)
-  }, [trackingStartedAt, isPaused])
-
-  const persistTrackingDraft = useCallback((draft: TrackingDraft) => {
-    setTrackingDraft(draft)
-    void setMetadata(trackingDraftKey, draft)
-  }, [])
-
-  const updateTrackingTitle = useCallback(
-    (title: string) => persistTrackingDraft({ ...trackingDraft, title }),
-    [persistTrackingDraft, trackingDraft],
-  )
-
-  const applyTitleSuggestion = useCallback(
-    (title: string, tagIds: string[]) => persistTrackingDraft({ ...trackingDraft, title, tagIds }),
-    [persistTrackingDraft, trackingDraft],
-  )
-
-  const toggleTrackingTag = useCallback(
-    (tagId: string) => {
-      persistTrackingDraft({
-        ...trackingDraft,
-        tagIds: trackingDraft.tagIds.includes(tagId)
-          ? trackingDraft.tagIds.filter((id) => id !== tagId)
-          : [...trackingDraft.tagIds, tagId],
-      })
-    },
-    [persistTrackingDraft, trackingDraft],
-  )
-
-  const toggleTimeTrack = useCallback(async (): Promise<WorkBlock | null> => {
-    if (!trackingStartedAt) {
-      await removeMetadata(trackingPausedElapsedKey)
-      setPausedElapsedMs(null)
-      const start = new Date()
-      await setMetadata(trackingStorageKey, start.toISOString())
-      await setMetadata(trackingDraftKey, trackingDraft)
-      setTrackingStartedAt(start)
-      setStatus('已開始追蹤時間。')
-      return null
-    }
-
+  async function commit(next: TrackingSession | null, options: CommitOptions = {}) {
+    const current = sessionRef.current
+    if (next) next = { ...next, revision: crypto.randomUUID() }
+    let saved: Awaited<ReturnType<typeof commitLocalTracking>>
     try {
-      const endedAt = new Date(trackingStartedAt.getTime() + currentElapsedMs())
-      const safeEnd = endedAt > trackingStartedAt ? endedAt : addMinutes(trackingStartedAt, 1)
-      const created = await createWorkBlock({
-        title: trackingDraft.title.trim() || '未命名時間區塊',
-        notes: trackingDraft.notes,
-        startedAt: trackingStartedAt.toISOString(),
-        endedAt: safeEnd.toISOString(),
-        tagIds: trackingDraft.tagIds,
-      })
-
-      await removeMetadata(trackingStorageKey)
-      await removeMetadata(trackingDraftKey)
-      await removeMetadata(trackingPausedElapsedKey)
-      setTrackingStartedAt(null)
-      setTrackingDraft({ ...defaultTrackingDraft })
-      setPausedElapsedMs(null)
-      setStatus('已停止追蹤，時間區塊已建立。')
-      void runSync()
-      return created
-    } catch (error: unknown) {
-      setStatus(getErrorMessage(error))
-      return null
+      saved = await commitLocalTracking(trackingSessionKey, current?.revision ?? null, next, options)
+    } catch (error) {
+      const restored = await readTrackingState()
+      applySession(restored.session)
+      applyDraft(restored.draft)
+      throw error
     }
-  }, [createWorkBlock, currentElapsedMs, runSync, setStatus, trackingDraft, trackingStartedAt])
+    applySession(saved.session)
+    return saved
+  }
 
-  const startTracking = useCallback(
-    async (title: string, tagIds: string[]): Promise<void> => {
-      if (trackingStartedAt) {
+  function updateDraft(draft: TrackingDraft) {
+    if (!ready || transitionRef.current) return
+    applyDraft(draft)
+    void enqueue(async () => {
+      const current = sessionRef.current
+      if (current) await commit({ ...current, draft })
+      else await setMetadata(trackingDraftKey, draft)
+    })
+  }
+
+  async function startTracking(title: string, tagIds: string[]) {
+    await transition(async () => {
+      if (sessionRef.current) {
         setStatus('已在追蹤中，請先停止目前的追蹤。')
         return
       }
+      await beginTracking({ title: title.trim() || unnamed, tagIds, notes: '' })
+    })
+  }
 
-      await removeMetadata(trackingPausedElapsedKey)
-      setPausedElapsedMs(null)
-      const start = new Date()
-      const draft: TrackingDraft = { title: title.trim() || '未命名時間區塊', notes: '', tagIds }
-      await setMetadata(trackingStorageKey, start.toISOString())
-      await setMetadata(trackingDraftKey, draft)
-      setTrackingStartedAt(start)
-      setTrackingDraft(draft)
-      setStatus('已開始追蹤時間。')
-    },
-    [setStatus, trackingStartedAt],
-  )
+  async function beginTracking(draft: TrackingDraft) {
+    await commit(newSession(draft, new Date().toISOString(), null))
+    applyDraft(draft)
+    setStatus('已開始追蹤時間。')
+  }
 
-  const commitTrackingEdit = useCallback(
-    (form: BlockForm): boolean => {
+  async function toggleTimeTrack(): Promise<WorkBlock | null> {
+    const stoppedAt = Date.now()
+    return await transition(async () => {
+      const current = sessionRef.current
+      if (!current) {
+        await beginTracking(draftRef.current)
+        return null
+      }
+      const block = trackingBlockPayload(current, trackingSegmentsAt(current, stoppedAt))
+      const { block: saved } = await commit(null, { block, clearKeys: [trackingDraftKey] })
+      applyDraft(defaultTrackingDraft)
+      if (saved) {
+        await refreshData()
+        setStatus('已停止追蹤，時間區塊已建立。')
+        void runSync()
+      } else {
+        setStatus('已停止追蹤。')
+      }
+      return saved
+    }) ?? null
+  }
+
+  async function pauseTracking() {
+    const now = Date.now()
+    await transition(async () => {
+      const current = sessionRef.current
+      if (!current?.openStartedAt) return
+      await commit({
+        ...current,
+        segments: trackingSegmentsAt(current, now),
+        openStartedAt: null,
+        pausedAt: new Date(now).toISOString(),
+      })
+      setStatus('已暫停計時。')
+    })
+  }
+
+  async function resumeTracking(forceNewBlock = false) {
+    const now = new Date()
+    await transition(async () => {
+      const current = sessionRef.current
+      if (!current?.pausedAt) return
+      const lastEnd = current.segments.at(-1)?.endedAt
+      const startedAt = lastEnd && lastEnd > now.toISOString() ? lastEnd : now.toISOString()
+      if (current.segments.length && (forceNewBlock || shouldOpenNextBlock(current.pausedAt, now))) {
+        const title = current.draft.title.trim() || unnamed
+        const tagIds = current.draft.tagIds
+        const groupId = current.groupId ?? crypto.randomUUID()
+        const group = current.groupId ? undefined : { id: groupId, title, tagIds }
+        const block = trackingBlockPayload({ ...current, groupId }, current.segments)
+        const draft = { title, tagIds, notes: '' }
+        const { session: next } = await commit(newSession(draft, startedAt, groupId), { block, group, prefillFromGroup: true })
+        applyDraft(next!.draft)
+        await refreshData()
+        setStatus('已在同組開始新時間區塊。')
+        void runSync()
+        return
+      }
+      await commit({ ...current, openStartedAt: startedAt, pausedAt: null })
+      setStatus('已繼續計時。')
+    })
+  }
+
+  async function commitTrackingEdit(form: BlockForm): Promise<boolean> {
+    return Boolean(await transition(async () => {
+      const current = sessionRef.current
+      if (!current) return false
       const title = form.title.trim()
-      const start = new Date(form.startedAt)
-
-      if (!title) {
-        setStatus('標題不可為空。')
-        return false
+      if (!title) throw new Error('標題不可為空。')
+      const segments = form.segments?.length ? normalizeTimeSegments(form.segments) : []
+      const open = current.openStartedAt ? new Date(form.openStartedAt ?? '') : null
+      if (open && (!Number.isFinite(open.getTime()) || open.getTime() > Date.now())) {
+        throw new Error('目前片段的開始時間須早於現在。')
       }
-
-      if (Number.isNaN(start.getTime())) {
-        setStatus('時間格式不正確。')
-        return false
-      }
-
-      const draft: TrackingDraft = { title, notes: form.notes, tagIds: form.tagIds }
-      void setMetadata(trackingStorageKey, start.toISOString())
-      void setMetadata(trackingDraftKey, draft)
-      setTrackingStartedAt(start)
-      setTrackingDraft(draft)
-      setNowTick(Date.now())
-
-      if (pausedElapsedMs !== null) {
-        const end = new Date(form.endedAt)
-        const nextElapsed = Number.isNaN(end.getTime())
-          ? pausedElapsedMs
-          : Math.max(0, end.getTime() - start.getTime())
-        void setMetadata(trackingPausedElapsedKey, nextElapsed)
-        setPausedElapsedMs(nextElapsed)
-      }
-
+      const start = open?.toISOString() ?? null
+      const lastEnd = segments.at(-1)?.endedAt
+      if (lastEnd && start && lastEnd > start) throw new Error('計時片段不可重疊。')
+      if (lastEnd && Date.parse(lastEnd) > Date.now()) throw new Error('片段結束時間須早於現在。')
+      const draft = { title, notes: form.notes, tagIds: form.tagIds }
+      await commit({ ...current, draft, segments, openStartedAt: start })
+      applyDraft(draft)
       setStatus('追蹤資料已更新。')
       return true
-    },
-    [pausedElapsedMs, setStatus],
-  )
+    }))
+  }
 
-  const beginEditElapsed = useCallback(() => {
-    if (!trackingStartedAt) {
-      return
-    }
+  const segments = useMemo(() => session ? trackingSegmentsAt(session, nowTick) : [], [session, nowTick])
+  const trackingElapsedMs = segmentsDurationMs(segments)
+  const elapsedEditable = Boolean(session && session.segments.length + Number(Boolean(openStartedAt)) <= 1)
 
-    setElapsedDraft(formatElapsed(currentElapsedMs()))
-    setElapsedEditing(true)
-  }, [currentElapsedMs, trackingStartedAt])
-
-  const commitElapsed = useCallback(() => {
-    setElapsedEditing(false)
-    const ms = parseElapsed(elapsedDraft)
-
-    if (ms === null || !trackingStartedAt) {
-      return
-    }
-
-    if (pausedElapsedMs !== null) {
-      const pausedAt = trackingStartedAt.getTime() + pausedElapsedMs
-      const start = new Date(pausedAt - ms)
-      void setMetadata(trackingStorageKey, start.toISOString())
-      void setMetadata(trackingPausedElapsedKey, ms)
-      setTrackingStartedAt(start)
-      setPausedElapsedMs(ms)
-      return
-    }
-
-    const start = new Date(Date.now() - ms)
-    void setMetadata(trackingStorageKey, start.toISOString())
-    setTrackingStartedAt(start)
-    setNowTick(Date.now())
-  }, [elapsedDraft, pausedElapsedMs, trackingStartedAt])
-
-  const cancelEditElapsed = useCallback(() => setElapsedEditing(false), [])
-
-  const pauseTracking = useCallback(async (): Promise<void> => {
-    if (!trackingStartedAt || isPaused) {
-      return
-    }
-
-    const elapsed = Math.max(0, Date.now() - trackingStartedAt.getTime())
-    await setMetadata(trackingPausedElapsedKey, elapsed)
-    setPausedElapsedMs(elapsed)
-    setStatus('已暫停計時。')
-  }, [isPaused, setStatus, trackingStartedAt])
-
-  const resumeTracking = useCallback(async (): Promise<void> => {
-    if (pausedElapsedMs === null) {
-      return
-    }
-
-    const start = new Date(Date.now() - pausedElapsedMs)
-    await setMetadata(trackingStorageKey, start.toISOString())
-    await removeMetadata(trackingPausedElapsedKey)
-    setTrackingStartedAt(start)
-    setPausedElapsedMs(null)
-    setNowTick(Date.now())
-    setStatus('已繼續計時。')
-  }, [pausedElapsedMs, setStatus])
+  function commitElapsed() {
+    const ms = elapsedDraft === null ? null : parseElapsed(elapsedDraft)
+    setElapsedDraft(null)
+    if (ms === null || !elapsedEditable || !Number.isFinite(ms)) return
+    const now = Date.now()
+    void enqueue(async () => {
+      const current = sessionRef.current
+      if (!current || current.segments.length + Number(Boolean(current.openStartedAt)) > 1) return
+      if (current.openStartedAt) {
+        const startedAt = new Date(now - ms).toISOString()
+        await commit({ ...current, openStartedAt: startedAt })
+      } else if (current.pausedAt) {
+        const endedAt = current.segments[0]?.endedAt ?? current.pausedAt
+        const startedAt = new Date(Date.parse(endedAt) - ms).toISOString()
+        await commit({ ...current, segments: ms > 0 ? [{ startedAt, endedAt }] : [] })
+      }
+    })
+  }
 
   return {
-    trackingStartedAt,
+    session,
+    segments,
     trackingDraft,
-    isPaused,
+    isPaused: Boolean(session?.pausedAt),
+    isBusy: !ready || transitioning,
     trackingElapsedMs,
-    elapsedEditing,
+    nowTick,
     elapsedDraft,
+    elapsedEditable,
     trackingTagPickerOpen,
     setElapsedDraft,
     setTrackingTagPickerOpen,
-    cancelEditElapsed,
-    updateTrackingTitle,
-    applyTitleSuggestion,
-    toggleTrackingTag,
-    beginEditElapsed,
+    cancelEditElapsed: () => setElapsedDraft(null),
+    updateTrackingTitle: (title: string) => updateDraft({ ...draftRef.current, title }),
+    applyTitleSuggestion: (title: string, tagIds: string[]) => updateDraft({ ...draftRef.current, title, tagIds }),
+    toggleTrackingTag: (tagId: string) => {
+      const draft = draftRef.current
+      updateDraft({
+        ...draft,
+        tagIds: draft.tagIds.includes(tagId)
+          ? draft.tagIds.filter((id) => id !== tagId)
+          : [...draft.tagIds, tagId],
+      })
+    },
+    beginEditElapsed: () => {
+      if (elapsedEditable) setElapsedDraft(formatElapsed(trackingElapsedMs))
+    },
     commitElapsed,
     toggleTimeTrack,
     startTracking,
     commitTrackingEdit,
     pauseTracking,
     resumeTracking,
+  }
+}
+
+export type TimeTracking = ReturnType<typeof useTimeTracking>
+
+function newSession(draft: TrackingDraft, startedAt: string, groupId: string | null): TrackingSession {
+  return {
+    revision: crypto.randomUUID(),
+    blockId: crypto.randomUUID(),
+    groupId,
+    draft,
+    segments: [],
+    openStartedAt: startedAt,
+    pausedAt: null,
+  }
+}
+
+function trackingBlockPayload(current: TrackingSession, segments: TimeSegment[]): WorkBlockPayload | undefined {
+  if (!segments.length) return undefined
+  return {
+    ...current.draft,
+    title: current.draft.title.trim() || unnamed,
+    id: current.blockId,
+    groupId: current.groupId,
+    segments,
+    startedAt: segments[0].startedAt,
+    endedAt: segments[segments.length - 1].endedAt,
   }
 }

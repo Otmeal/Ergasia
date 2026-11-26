@@ -1,3 +1,5 @@
+import type { TimeSegment } from '../types'
+
 export function toDateTimeLocal(date: Date): string {
   const offsetMs = date.getTimezoneOffset() * 60_000
   return new Date(date.getTime() - offsetMs).toISOString().slice(0, 16)
@@ -45,19 +47,7 @@ export function parseElapsed(value: string): number | null {
     return null
   }
 
-  let hours = 0
-  let minutes = 0
-  let seconds = 0
-
-  if (numbers.length === 3) {
-    ;[hours, minutes, seconds] = numbers
-  } else if (numbers.length === 2) {
-    ;[minutes, seconds] = numbers
-  } else {
-    ;[seconds] = numbers
-  }
-
-  return (hours * 3600 + minutes * 60 + seconds) * 1000
+  return numbers.reduce((seconds, part) => seconds * 60 + part, 0) * 1000
 }
 
 export function formatRange(start: string, end: string): string {
@@ -66,18 +56,15 @@ export function formatRange(start: string, end: string): string {
   const day = new Intl.DateTimeFormat('zh-TW', {
     month: '2-digit',
     day: '2-digit',
-  }).format(startDate)
+  })
   const time = new Intl.DateTimeFormat('zh-TW', {
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
   })
 
-  return `${day} ${time.format(startDate)}-${time.format(endDate)}`
-}
-
-export function durationMinutes(start: string, end: string): number {
-  return Math.max(0, Math.round((new Date(end).getTime() - new Date(start).getTime()) / 60_000))
+  const endPrefix = startDate.toDateString() !== endDate.toDateString() ? `${day.format(endDate)} ` : ''
+  return `${day.format(startDate)} ${time.format(startDate)}-${endPrefix}${time.format(endDate)}`
 }
 
 export function formatMinutes(minutes: number): string {
@@ -93,10 +80,6 @@ export function formatMinutes(minutes: number): string {
   }
 
   return `${hours} 小時 ${rest} 分`
-}
-
-export function formatDuration(start: string, end: string): string {
-  return formatMinutes(durationMinutes(start, end))
 }
 
 export type ListPeriod = 'day' | 'week'
@@ -141,10 +124,54 @@ export function formatPeriodLabel(iso: string, period: ListPeriod): string {
   return `${date.format(start)}（${weekday}）`
 }
 
+type TemporalBlock = TimeSegment & { segments?: TimeSegment[] }
+
+export function workBlockSegments(block: TemporalBlock): TimeSegment[] {
+  return block.segments ?? [{ startedAt: block.startedAt, endedAt: block.endedAt }]
+}
+
+export function segmentsDurationMs(segments: TimeSegment[]): number {
+  return segments.reduce((total, segment) => {
+    const duration = Date.parse(segment.endedAt) - Date.parse(segment.startedAt)
+    return total + (Number.isFinite(duration) ? Math.max(0, duration) : 0)
+  }, 0)
+}
+
+export function workBlockDurationMs(block: TemporalBlock): number {
+  return segmentsDurationMs(workBlockSegments(block))
+}
+
+export function segmentsInRange(segments: TimeSegment[], from: number, to: number): TimeSegment[] {
+  return segments.flatMap((segment) => {
+    const start = Math.max(Date.parse(segment.startedAt), from)
+    const end = Math.min(Date.parse(segment.endedAt), to)
+    return Number.isFinite(start) && Number.isFinite(end) && start < end
+      ? [{ startedAt: new Date(start).toISOString(), endedAt: new Date(end).toISOString() }]
+      : []
+  })
+}
+
+export function splitSegmentsByDay(segments: TimeSegment[]): TimeSegment[] {
+  return segments.flatMap((segment) => {
+    let start = Date.parse(segment.startedAt)
+    const end = Date.parse(segment.endedAt)
+    const parts: TimeSegment[] = []
+    while (Number.isFinite(start) && Number.isFinite(end) && start < end) {
+      const nextDay = new Date(start)
+      nextDay.setHours(0, 0, 0, 0)
+      nextDay.setDate(nextDay.getDate() + 1)
+      const partEnd = Math.min(end, nextDay.getTime())
+      parts.push({ startedAt: new Date(start).toISOString(), endedAt: new Date(partEnd).toISOString() })
+      start = partEnd
+    }
+    return parts
+  })
+}
+
 export function formatTotalDuration(
-  blocks: Array<{ startedAt: string; endedAt: string }>,
+  blocks: TemporalBlock[],
 ): string {
-  const minutes = blocks.reduce((total, block) => total + durationMinutes(block.startedAt, block.endedAt), 0)
+  const minutes = Math.round(blocks.reduce((total, block) => total + workBlockDurationMs(block), 0) / 60_000)
   const hours = Math.floor(minutes / 60)
   const rest = minutes % 60
 

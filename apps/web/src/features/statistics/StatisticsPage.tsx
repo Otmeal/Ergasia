@@ -10,7 +10,7 @@ import {
 } from 'recharts'
 import { TagPills } from '../../components/TagPills'
 import type { Tag, WorkBlock } from '../../types'
-import { durationMinutes, formatMinutes } from '../../utils/dateTime'
+import { formatMinutes, segmentsDurationMs, segmentsInRange, splitSegmentsByDay, workBlockSegments } from '../../utils/dateTime'
 
 type StatsPreset = 'day' | 'week' | 'month' | 'custom'
 
@@ -23,7 +23,7 @@ type TagStat = {
   id: string | null
   name: string
   color: string | null
-  minutes: number
+  durationMs: number
 }
 
 type DayPoint = {
@@ -36,7 +36,7 @@ type TitleTagStat = {
   title: string
   tags: Tag[]
   count: number
-  minutes: number
+  durationMs: number
 }
 
 const UNTAGGED_KEY = '__untagged__'
@@ -98,17 +98,14 @@ function buildStats(workBlocks: WorkBlock[], range: StatsRange) {
   const stats = new Map<string, TagStat>()
   const titleTagStats = new Map<string, TitleTagStat>()
   const dailyMap = new Map<string, number>()
-  let totalMinutes = 0
+  let totalMs = 0
 
   for (const block of workBlocks) {
-    const startedDate = new Date(block.startedAt)
-    const started = startedDate.getTime()
-    if (Number.isNaN(started) || started < from || started >= to) {
-      continue
-    }
+    const segments = segmentsInRange(workBlockSegments(block), from, to)
+    if (segments.length === 0) continue
 
-    const minutes = durationMinutes(block.startedAt, block.endedAt)
-    totalMinutes += minutes
+    const milliseconds = segmentsDurationMs(segments)
+    totalMs += milliseconds
 
     const title = block.title.trim()
     const tags = [...block.tags].sort((a, b) => a.id.localeCompare(b.id))
@@ -116,19 +113,21 @@ function buildStats(workBlocks: WorkBlock[], range: StatsRange) {
     const titleTagStat = titleTagStats.get(titleTagKey)
     if (titleTagStat) {
       titleTagStat.count += 1
-      titleTagStat.minutes += minutes
+      titleTagStat.durationMs += milliseconds
     } else {
       titleTagStats.set(titleTagKey, {
         key: titleTagKey,
         title,
         tags,
         count: 1,
-        minutes,
+        durationMs: milliseconds,
       })
     }
 
-    const dayKey = toDateInput(startedDate)
-    dailyMap.set(dayKey, (dailyMap.get(dayKey) ?? 0) + minutes)
+    for (const segment of splitSegmentsByDay(segments)) {
+      const dayKey = toDateInput(new Date(segment.startedAt))
+      dailyMap.set(dayKey, (dailyMap.get(dayKey) ?? 0) + segmentsDurationMs([segment]))
+    }
 
     const buckets =
       block.tags.length > 0
@@ -138,15 +137,19 @@ function buildStats(workBlocks: WorkBlock[], range: StatsRange) {
     for (const bucket of buckets) {
       let stat = stats.get(bucket.key)
       if (!stat) {
-        stat = { id: bucket.id, name: bucket.name, color: bucket.color, minutes: 0 }
+        stat = { id: bucket.id, name: bucket.name, color: bucket.color, durationMs: 0 }
         stats.set(bucket.key, stat)
       }
-      stat.minutes += minutes
+      stat.durationMs += milliseconds
     }
   }
 
-  const rows = [...stats.values()].sort((a, b) => b.minutes - a.minutes)
-  const titleTagRows = [...titleTagStats.values()].sort(
+  const toMinutes = <Row extends { durationMs: number },>({ durationMs, ...row }: Row) => ({
+    ...row,
+    minutes: Math.round(durationMs / 60_000),
+  })
+  const rows = [...stats.values()].map(toMinutes).sort((a, b) => b.minutes - a.minutes)
+  const titleTagRows = [...titleTagStats.values()].map(toMinutes).sort(
     (a, b) => b.minutes - a.minutes || a.title.localeCompare(b.title, 'zh-TW'),
   )
   const maxMinutes = rows.reduce((max, row) => Math.max(max, row.minutes), 0)
@@ -154,10 +157,10 @@ function buildStats(workBlocks: WorkBlock[], range: StatsRange) {
   const days: DayPoint[] = []
   for (const cursor = new Date(fromDate); cursor.getTime() < to; cursor.setDate(cursor.getDate() + 1)) {
     const key = toDateInput(cursor)
-    days.push({ key, minutes: dailyMap.get(key) ?? 0 })
+    days.push({ key, minutes: Math.round((dailyMap.get(key) ?? 0) / 60_000) })
   }
 
-  return { rows, titleTagRows, totalMinutes, maxMinutes, days }
+  return { rows, titleTagRows, totalMinutes: Math.round(totalMs / 60_000), maxMinutes, days }
 }
 
 type DailyChartProps = {

@@ -1,14 +1,13 @@
 import type { DateSelectArg, EventClickArg, EventDropArg, EventMountArg } from '@fullcalendar/core'
 import type { EventResizeDoneArg } from '@fullcalendar/interaction'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { WorkBlock } from '../../types'
-import { addMinutes, toDateTimeLocal } from '../../utils/dateTime'
+import type { WorkBlock, WorkBlockPayload } from '../../types'
+import { addMinutes } from '../../utils/dateTime'
 import { getErrorMessage } from '../../utils/presentation'
 import type { WorkspaceData } from '../workspace/useWorkspaceData'
+import type { TrackingSession } from '../tracking/types'
 import { blockToForm, createEmptyBlockForm, formToPayload } from './form'
 import type { BlockForm, ViewMode } from './types'
-
-export const trackingEventId = '__tracking__'
 
 export type ContextMenuState = { blockId: string; x: number; y: number } | null
 
@@ -21,11 +20,8 @@ export type WorkBlockEditor = {
   contextMenu: ContextMenuState
   selectBlock: (block: WorkBlock) => void
   openEditor: (block: WorkBlock) => void
-  openTrackingEditor: (
-    startedAt: Date,
-    endedAt: Date,
-    form: Pick<BlockForm, 'title' | 'notes' | 'tagIds'>,
-  ) => void
+  openTrackingEditor: (session: TrackingSession) => void
+  splitSelectedBlock: (boundary: number) => Promise<void>
   closeEditor: () => void
   saveBlock: () => Promise<void>
   deleteBlock: (blockId: string) => Promise<void>
@@ -80,14 +76,14 @@ export function useWorkBlockEditor(
   )
 
   const openTrackingEditor = useCallback(
-    (startedAt: Date, endedAt: Date, form: Pick<BlockForm, 'title' | 'notes' | 'tagIds'>) => {
+    (session: TrackingSession) => {
       setSelectedBlockId(null)
       setBlockForm({
-        title: form.title,
-        notes: form.notes,
-        startedAt: toDateTimeLocal(startedAt),
-        endedAt: toDateTimeLocal(endedAt),
-        tagIds: form.tagIds,
+        ...session.draft,
+        startedAt: '',
+        endedAt: '',
+        segments: session.segments,
+        openStartedAt: session.openStartedAt,
       })
       setIsTrackingEdit(true)
       setIsEditorOpen(true)
@@ -127,20 +123,41 @@ export function useWorkBlockEditor(
 
   const saveBlock = useCallback(async () => {
     try {
+      if (selectedBlockId && !selectedBlock) throw new Error('時間區塊不存在。')
       const payload = formToPayload(blockForm)
-      const wasEditing = Boolean(selectedBlockId)
-      const saved = selectedBlockId
-        ? await workspace.updateWorkBlock(selectedBlockId, payload)
-        : await workspace.createWorkBlock(payload)
+      let saved: WorkBlock
+      if (selectedBlock) {
+        const patch: Partial<WorkBlockPayload> = {}
+        if (selectedBlock.title !== payload.title) patch.title = payload.title
+        if ((selectedBlock.notes ?? '') !== payload.notes) patch.notes = payload.notes
+        if (JSON.stringify(selectedBlock.tags.map((tag) => tag.id)) !== JSON.stringify(payload.tagIds)) {
+          patch.tagIds = payload.tagIds
+        }
+        if (JSON.stringify(selectedBlock.segments) !== JSON.stringify(payload.segments)) patch.segments = payload.segments
+        saved = Object.keys(patch).length ? await workspace.updateWorkBlock(selectedBlock.id, patch) : selectedBlock
+      } else {
+        saved = await workspace.createWorkBlock(payload)
+      }
 
       selectBlock(saved)
       setIsEditorOpen(false)
-      workspace.setStatus(wasEditing ? '時間區塊已更新。' : '時間區塊已建立。')
+      workspace.setStatus(selectedBlock ? '時間區塊已更新。' : '時間區塊已建立。')
       void workspace.runSync()
     } catch (error: unknown) {
       workspace.setStatus(getErrorMessage(error))
     }
-  }, [blockForm, selectedBlockId, selectBlock, workspace])
+  }, [blockForm, selectedBlock, selectedBlockId, selectBlock, workspace])
+
+  const splitSelectedBlock = useCallback(async (boundary: number) => {
+    if (!selectedBlock) return
+    try {
+      const second = await workspace.splitWorkBlock(selectedBlock.id, boundary)
+      openEditor(second)
+      workspace.setStatus('已拆分時間區塊。')
+    } catch (error: unknown) {
+      workspace.setStatus(getErrorMessage(error))
+    }
+  }, [openEditor, selectedBlock, workspace])
 
   const deleteBlock = useCallback(
     async (blockId: string) => {
@@ -262,12 +279,12 @@ export function useWorkBlockEditor(
 
   const handleEventClick = useCallback(
     (eventClick: EventClickArg, onTrackingClick: () => void) => {
-      if (eventClick.event.id === trackingEventId) {
+      if (eventClick.event.extendedProps.isTracking) {
         onTrackingClick()
         return
       }
 
-      const block = workspace.workBlocks.find((item) => item.id === eventClick.event.id)
+      const block = workspace.workBlocks.find((item) => item.id === eventClick.event.extendedProps.workBlockId)
 
       if (block) {
         openEditor(block)
@@ -277,13 +294,12 @@ export function useWorkBlockEditor(
   )
 
   const handleEventDidMount = useCallback((info: EventMountArg) => {
-    if (info.event.id === trackingEventId) {
-      return
-    }
+    const blockId = info.event.extendedProps.workBlockId
+    if (typeof blockId !== 'string') return
 
     info.el.addEventListener('contextmenu', (event) => {
       event.preventDefault()
-      setContextMenu({ blockId: info.event.id, x: event.clientX, y: event.clientY })
+      setContextMenu({ blockId, x: event.clientX, y: event.clientY })
     })
   }, [])
 
@@ -329,6 +345,7 @@ export function useWorkBlockEditor(
     selectBlock,
     openEditor,
     openTrackingEditor,
+    splitSelectedBlock,
     closeEditor,
     saveBlock,
     deleteBlock,

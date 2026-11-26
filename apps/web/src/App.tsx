@@ -27,69 +27,37 @@ function App() {
   const tagEditor = useTagEditor(workspace, workBlockEditor.removeTagReference)
   const tracking = useTimeTracking(workspace)
 
-  const calendarEvents = useMemo(
-    () =>
-      createCalendarEvents(
-        workspace.workBlocks,
-        tracking.trackingStartedAt,
-        tracking.trackingElapsedMs,
-        tracking.trackingDraft.tagIds,
-        tracking.trackingDraft.title,
-        workspace.tags,
-      ),
-    [
-      tracking.trackingElapsedMs,
-      tracking.trackingDraft.tagIds,
-      tracking.trackingDraft.title,
-      tracking.trackingStartedAt,
-      workspace.tags,
-      workspace.workBlocks,
-    ],
-  )
+  const trackedTags = useMemo(() => workspace.tags.filter((tag) => tracking.trackingDraft.tagIds.includes(tag.id)), [workspace.tags, tracking.trackingDraft.tagIds])
 
   const activeTracking = useMemo<ActiveTracking | null>(() => {
-    if (!tracking.trackingStartedAt) {
-      return null
-    }
-
+    if (!tracking.session) return null
     const title = tracking.trackingDraft.title.trim() || '追蹤中…'
-
+    const now = tracking.session.openStartedAt ?? tracking.session.pausedAt ?? ''
     return {
       title: tracking.isPaused ? `${title}（暫停中）` : title,
-      startedAt: tracking.trackingStartedAt.toISOString(),
-      endedAt: new Date(
-        tracking.trackingStartedAt.getTime() + Math.max(tracking.trackingElapsedMs, 1000),
-      ).toISOString(),
-      tags: workspace.tags.filter((tag) => tracking.trackingDraft.tagIds.includes(tag.id)),
+      startedAt: tracking.segments[0]?.startedAt ?? now,
+      endedAt: tracking.segments.at(-1)?.endedAt ?? now,
+      segments: tracking.segments,
+      tags: trackedTags,
     }
-  }, [
-    tracking.isPaused,
-    tracking.trackingElapsedMs,
-    tracking.trackingDraft.tagIds,
-    tracking.trackingDraft.title,
-    tracking.trackingStartedAt,
-    workspace.tags,
-  ])
+  }, [tracking.session, tracking.segments, tracking.trackingDraft.title, tracking.isPaused, trackedTags])
+
+  const calendarEvents = useMemo(
+    () => createCalendarEvents(workspace.workBlocks, activeTracking),
+    [workspace.workBlocks, activeTracking],
+  )
 
   function openTrackingEditor() {
-    if (!tracking.trackingStartedAt) {
-      return
-    }
-
-    workBlockEditor.openTrackingEditor(
-      tracking.trackingStartedAt,
-      new Date(tracking.trackingStartedAt.getTime() + Math.max(tracking.trackingElapsedMs, 1000)),
-      tracking.trackingDraft,
-    )
+    if (tracking.session) workBlockEditor.openTrackingEditor(tracking.session)
   }
 
   function handleBlockSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     if (workBlockEditor.isTrackingEdit) {
-      if (tracking.commitTrackingEdit(workBlockEditor.blockForm)) {
-        workBlockEditor.closeEditor()
-      }
+      void tracking.commitTrackingEdit(workBlockEditor.blockForm).then((saved) => {
+        if (saved) workBlockEditor.closeEditor()
+      })
       return
     }
 
@@ -164,6 +132,13 @@ function App() {
             ) : (
               <ListPage
                 activeTracking={activeTracking}
+                workBlockGroups={workspace.workBlockGroups}
+                tags={workspace.tags}
+                isSaving={workspace.isSaving}
+                onCreateGroup={workspace.createWorkBlockGroup}
+                onUpdateGroup={workspace.updateWorkBlockGroup}
+                onAssignGroup={workspace.assignWorkBlockGroup}
+                onMergeBlocks={workspace.mergeWorkBlocks}
                 onSelectTracking={openTrackingEditor}
                 onSelect={workBlockEditor.openEditor}
                 onStartTracking={(title, tagIds) => void tracking.startTracking(title, tagIds)}
@@ -178,13 +153,15 @@ function App() {
       {workBlockEditor.isEditorOpen ? (
         <WorkBlockEditorModal
           blockForm={workBlockEditor.blockForm}
-          isSaving={workspace.isSaving}
+          isSaving={workspace.isSaving || tracking.isBusy}
           isTracking={workBlockEditor.isTrackingEdit}
+          trackingNow={tracking.nowTick}
           selectedBlock={workBlockEditor.selectedBlock}
           tags={workspace.tags}
           workBlocks={workspace.workBlocks}
           onClose={workBlockEditor.closeEditor}
           onDelete={() => void workBlockEditor.removeSelectedBlock()}
+          onSplit={(boundary) => void workBlockEditor.splitSelectedBlock(boundary)}
           onSubmit={handleBlockSubmit}
           onTagToggle={workBlockEditor.toggleBlockTag}
           onUpdate={workBlockEditor.updateBlockForm}
