@@ -1,4 +1,6 @@
 import { syncOperations } from './api'
+import { applyPeerOperation, comparable, snapshotChanges, validatePeerSnapshot } from './peerModel'
+import type { PeerSnapshot, PeerOperation, PeerConflict, PeerChange, PeerRecord } from './peerModel'
 import type { TrackingSession } from './features/tracking/types'
 import type {
   SyncEntity,
@@ -18,6 +20,45 @@ const dbName = 'ergasia.local-first'
 const dbVersion = 2
 const storeNames = ['workBlocks', 'workBlockGroups', 'tags', 'syncOperations', 'metadata']
 const syncSequenceKey = 'ergasia.sync.sequence'
+const peerKey = 'ergasia.peer.state'
+export const peerListenerKey = 'ergasia.peer.listener'
+export const peerConnectorKey = 'ergasia.peer.connector'
+export const peerReservationKey = 'ergasia.peer.bootstrap.pending'
+const peerReceiptsKey = 'ergasia.peer.bootstrapReceipts'
+
+type PeerJournalEntry =
+  | { kind: 'applied'; operation: PeerOperation }
+  | { kind: 'conflict'; conflict: PeerConflict }
+  | { kind: 'resolved'; id: string; operation?: PeerOperation }
+
+export type PeerState = {
+  role: 'listener' | 'connector'
+  bind?: string
+  address?: string
+  bootstrapId: string
+  canonical: PeerSnapshot
+  optimistic: PeerSnapshot
+  pending: PeerOperation[]
+  conflicts: PeerConflict[]
+  receipts: Record<string, number>
+  journal: PeerJournalEntry[]
+  cursor: number
+}
+export type PeerExchangeRequest = { bootstrapId: string; cursor: number; operations: PeerOperation[] }
+export type PeerExchangeResponse = {
+  bootstrapId: string
+  cursor: number
+  entries: PeerJournalEntry[]
+  acknowledged: string[]
+  hasMore: boolean
+}
+
+const peerOperationBytes = 1024 * 1024
+const peerPageBytes = 6 * 1024 * 1024
+
+export function peerJsonBytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).byteLength
+}
 
 type MetadataRecord<T = unknown> = { key: string; value: T }
 
@@ -42,7 +83,11 @@ let dbPromise: Promise<IDBDatabase> | null = null
 let activeSync: Promise<SyncOutcome> | null = null
 
 export async function loadLocalData(): Promise<LocalDataSnapshot> {
-  return withStores('readonly', async (transaction) => toLocalSnapshot(await readRawSnapshot(transaction)))
+  return withStores('readonly', async (transaction) => {
+    const snapshot = toLocalSnapshot(await readRawSnapshot(transaction))
+    const peer = await requestToPromise<MetadataRecord<PeerState> | undefined>(transaction.objectStore('metadata').get(peerKey))
+    return peer ? { ...snapshot, pendingCount: peer.value.pending.length } : snapshot
+  })
 }
 
 export async function createLocalWorkBlock(payload: WorkBlockPayload): Promise<WorkBlock> {
@@ -242,9 +287,14 @@ export async function commitLocalTracking(
         raw.workBlockGroups.push(group)
         changes.push(groupCreate(group))
       }
+      const activeGroup = current?.value.groupId
+      const removedGroup = activeGroup && !raw.workBlockGroups.some((group) => group.id === activeGroup) &&
+        await requestToPromise<MetadataRecord<PeerState> | undefined>(metadata.get(peerKey))
+      if (removedGroup && next?.groupId === activeGroup) next = { ...next, groupId: null }
       if (options.block) {
-        assertGroupExists(raw, options.block.groupId)
-        saved = newBlock(options.block, raw.tags)
+        const block = removedGroup && options.block.groupId === activeGroup ? { ...options.block, groupId: null } : options.block
+        assertGroupExists(raw, block.groupId)
+        saved = newBlock(block, raw.tags)
         transaction.objectStore('workBlocks').add(saved)
         changes.push({ entity: 'workBlock', action: 'create', recordId: saved.id, payload: blockPayload(saved) })
       }
@@ -348,6 +398,9 @@ export async function setMetadata<T>(key: string, value: T): Promise<void> {
 async function performSync(): Promise<SyncOutcome> {
   const before = await withStores('readonly', readRawSnapshot)
   try {
+    if (await withStores('readonly', (transaction) => hasPeerConfiguration(transaction.objectStore('metadata')), ['metadata'])) {
+      throw new Error('裝置同步啟用中。')
+    }
     const operations = [...before.operations].sort(compareOperations)
     const response = await syncOperations(operations)
     if (!Array.isArray(response.workBlockGroups)) throw new Error('同步伺服器尚未支援區塊組。')
@@ -355,6 +408,7 @@ async function performSync(): Promise<SyncOutcome> {
       .filter((result) => result.status === 'applied').map((result) => result.operationId))
     const failed = response.results.filter((result) => result.status === 'failed')
     await withStores('readwrite', async (transaction) => {
+      if (await hasPeerConfiguration(transaction.objectStore('metadata'))) throw new Error('裝置同步啟用中。')
       const raw = await readRawSnapshot(transaction)
       const pending = raw.operations.filter((operation) => !appliedIds.has(operation.operationId))
       const changes = pending.flatMap<Pick<WorkBlockChange, 'recordId'> & { entity: string }>((operation) => operation.entity === 'workBlockBatch'
@@ -368,6 +422,9 @@ async function performSync(): Promise<SyncOutcome> {
         response.workBlocks.map(normalizeStoredBlock), pendingIds('workBlock'))
       mergeRemoteRecords(transaction.objectStore('workBlockGroups'), raw.workBlockGroups,
         response.workBlockGroups, pendingIds('workBlockGroup'))
+      const metadata = transaction.objectStore('metadata')
+      const counter = await requestToPromise<MetadataRecord<number> | undefined>(metadata.get(syncSequenceKey))
+      metadata.put({ key: syncSequenceKey, value: (counter?.value ?? 0) + 1 })
     })
     const snapshot = await loadLocalData()
     return {
@@ -384,6 +441,12 @@ async function performSync(): Promise<SyncOutcome> {
       error: error instanceof Error ? error.message : String(error),
     }
   }
+}
+
+async function hasPeerConfiguration(metadata: IDBObjectStore): Promise<boolean> {
+  const values = await Promise.all([peerKey, peerListenerKey, peerConnectorKey, peerReservationKey]
+    .map((key) => requestToPromise<MetadataRecord | undefined>(metadata.get(key))))
+  return values.some((record) => Boolean(record?.value))
 }
 
 function mergeRemoteRecords<T extends { id: string }>(
@@ -560,7 +623,7 @@ function resolveTags(tags: Tag[], tagIds: string[]): Tag[] {
 }
 
 function assertUniqueTagName(tags: Tag[], name: string, ignoreId?: string): void {
-  if (tags.some((tag) => tag.id !== ignoreId && tag.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+  if (tags.some((tag) => tag.id !== ignoreId && tag.name.trim().toLowerCase() === name.toLowerCase())) {
     throw new Error('標籤名稱已存在。')
   }
 }
@@ -581,6 +644,28 @@ async function queueOperation(
   const sequence = (counter?.value ?? 0) + 1
   const queuedAt = new Date().toISOString()
   metadata.put({ key: syncSequenceKey, value: sequence })
+  const peer = await requestToPromise<MetadataRecord<PeerState> | undefined>(metadata.get(peerKey))
+  if (peer) {
+    const next = await peerSnapshotInTransaction(transaction, String(sequence), peer.value.optimistic.tombstones, peer.value.optimistic.versions)
+    const changes = snapshotChanges(peer.value.optimistic, next)
+    if (changes.length) {
+      const operation: PeerOperation = { id: crypto.randomUUID(), changes }
+      if (peerJsonBytes(operation) > peerOperationBytes) throw new Error('本次變更過大，請分批儲存。')
+      const appliedOptimistic = applyPeerOperation(peer.value.optimistic, operation)
+      if (appliedOptimistic.conflict) throw new Error(appliedOptimistic.conflict.label)
+      next.versions = appliedOptimistic.snapshot.versions
+      next.tombstones = appliedOptimistic.snapshot.tombstones
+      if (peer.value.role === 'listener') {
+        peer.value.canonical = appliedOptimistic.snapshot
+        peer.value.journal.push({ kind: 'applied', operation })
+      } else {
+        peer.value.pending.push(operation)
+      }
+      peer.value.optimistic = next
+      metadata.put({ key: peerKey, value: peer.value })
+    }
+    return
+  }
   transaction.objectStore('syncOperations').add({
     operationId: `${queuedAt}-${crypto.randomUUID()}`, entity, action, recordId, payload, queuedAt, sequence,
   } satisfies SyncOperation)
@@ -602,11 +687,16 @@ async function withStores<T>(
   mode: IDBTransactionMode,
   process: (transaction: IDBTransaction) => T | Promise<T>,
   names = storeNames,
+  bypassPeerGate = false,
 ): Promise<T> {
   const db = await openDatabase()
   const transaction = db.transaction(names, mode)
   const done = transactionDone(transaction)
   try {
+    if (mode === 'readwrite' && names === storeNames && !bypassPeerGate) {
+      const reserved = await requestToPromise<MetadataRecord<unknown> | undefined>(transaction.objectStore('metadata').get(peerReservationKey))
+      if (reserved) throw new Error('同步設定進行中，請稍後再修改資料。')
+    }
     const result = await process(transaction)
     await done
     return result
@@ -661,4 +751,284 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
     transaction.oncomplete = () => resolve()
     transaction.onabort = () => reject(transaction.error ?? new Error('本機資料庫交易中止。'))
   })
+}
+
+async function peerSnapshotInTransaction(transaction: IDBTransaction, revision?: string, tombstones: string[] = [], versions?: Record<string, string>): Promise<PeerSnapshot> {
+  const raw = await readRawSnapshot(transaction)
+  const counter = revision ?? String((await requestToPromise<MetadataRecord<number> | undefined>(transaction.objectStore('metadata').get(syncSequenceKey)))?.value ?? 0)
+  const deleted = new Set(tombstones)
+  for (const operation of versions ? [] : [...raw.operations].sort(compareOperations)) {
+    const changes = operation.entity === 'workBlockBatch'
+      ? (operation.payload?.changes as WorkBlockChange[] | undefined) ?? []
+      : [operation]
+    for (const change of changes) {
+      const collection = change.entity === 'tag' ? 'tags' : change.entity === 'workBlock' ? 'workBlocks' : change.entity === 'workBlockGroup' ? 'workBlockGroups' : null
+      if (!collection) continue
+      const key = `${collection}:${change.recordId}`
+      if (change.action === 'delete') deleted.add(key)
+      else if (change.action === 'create') deleted.delete(key)
+    }
+  }
+  return { revision: counter, workBlocks: raw.workBlocks, workBlockGroups: raw.workBlockGroups, tags: raw.tags, tombstones: [...deleted], versions: { ...versions } }
+}
+
+function writePeerSnapshot(transaction: IDBTransaction, snapshot: PeerSnapshot): void {
+  const error = validatePeerSnapshot(snapshot)
+  if (error) throw new Error(error)
+  for (const name of ['tags', 'workBlockGroups', 'workBlocks'] as const) {
+    const store = transaction.objectStore(name)
+    store.clear()
+    for (const record of snapshot[name]) store.put(record)
+  }
+}
+
+export async function getPeerState(): Promise<PeerState | null> {
+  return getMetadata<PeerState>(peerKey)
+}
+
+export async function getPeerSnapshot(): Promise<PeerSnapshot> {
+  return withStores('readonly', async (transaction) => {
+    const state = await requestToPromise<MetadataRecord<PeerState> | undefined>(transaction.objectStore('metadata').get(peerKey))
+    return peerSnapshotInTransaction(transaction, undefined, state?.value.optimistic.tombstones, state?.value.optimistic.versions)
+  })
+}
+
+export async function reservePeerBootstrap(expectedRevision: string, staging: unknown): Promise<boolean> {
+  return withStores('readwrite', async (transaction) => {
+    const metadata = transaction.objectStore('metadata')
+    const existing = await requestToPromise<MetadataRecord<unknown> | undefined>(metadata.get(peerReservationKey))
+    if (existing) throw new Error('已有尚未完成的同步設定。')
+    const snapshot = await peerSnapshotInTransaction(transaction)
+    if (snapshot.revision !== expectedRevision) return false
+    metadata.put({ key: peerReservationKey, value: staging })
+    return true
+  }, storeNames, true)
+}
+
+export async function releasePeerBootstrap(id: string): Promise<void> {
+  await withStores('readwrite', async (transaction) => {
+    const metadata = transaction.objectStore('metadata')
+    const pending = await requestToPromise<MetadataRecord<{ request?: { id?: string } }> | undefined>(metadata.get(peerReservationKey))
+    if (pending?.value.request?.id === id) metadata.delete(peerReservationKey)
+  }, storeNames, true)
+}
+
+export async function getCompletedPeerBootstrap(id: string): Promise<PeerSnapshot | null> {
+  const receipts = await getMetadata<Record<string, PeerSnapshot>>(peerReceiptsKey)
+  return receipts && Object.hasOwn(receipts, id) ? receipts[id] : null
+}
+
+export async function commitPeerBootstrap(options: { role: 'listener' | 'connector'; bind?: string; address?: string; bootstrapId: string; expectedRevision: string; merged: PeerSnapshot }): Promise<PeerSnapshot | null> {
+  return withStores('readwrite', async (transaction) => {
+    const metadata = transaction.objectStore('metadata')
+    if (!/^[0-9a-f-]{36}$/i.test(options.bootstrapId)) throw new Error('同步識別碼格式錯誤。')
+    const receipts = (await requestToPromise<MetadataRecord<Record<string, PeerSnapshot>> | undefined>(metadata.get(peerReceiptsKey)))?.value ?? {}
+    if (Object.hasOwn(receipts, options.bootstrapId)) return receipts[options.bootstrapId]
+    const reservation = await requestToPromise<MetadataRecord<{ request?: { id?: string } }> | undefined>(metadata.get(peerReservationKey))
+    if (options.role === 'connector' && reservation?.value.request?.id !== options.bootstrapId) throw new Error('同步設定不符。')
+    if (options.role === 'listener' && reservation) throw new Error('同步設定進行中。')
+    const current = await peerSnapshotInTransaction(transaction)
+    if (current.revision !== options.expectedRevision) return null
+    const previous = await requestToPromise<MetadataRecord<PeerState> | undefined>(metadata.get(peerKey))
+    if (previous) throw new Error('對等同步已啟用。')
+    writePeerSnapshot(transaction, options.merged)
+    const revision = Number(current.revision) + 1
+    metadata.put({ key: syncSequenceKey, value: revision })
+    const merged = { ...options.merged, revision: String(revision) }
+    const state: PeerState = {
+      role: options.role, bind: options.bind, address: options.address, bootstrapId: options.bootstrapId,
+      canonical: merged, optimistic: merged, pending: [], conflicts: [], receipts: {}, journal: [], cursor: 0,
+    }
+    receipts[options.bootstrapId] = merged
+    metadata.put({ key: peerKey, value: state })
+    metadata.put({ key: peerReceiptsKey, value: receipts })
+    metadata.delete(peerReservationKey)
+    return merged
+  }, storeNames, true)
+}
+
+export async function preparePeerExchange(): Promise<PeerExchangeRequest> {
+  const state = await getPeerState()
+  if (!state || state.role !== 'connector') throw new Error('未設定連線端。')
+  return { bootstrapId: state.bootstrapId, cursor: state.cursor, operations: takePeerPage(state.pending, 100) }
+}
+
+function takePeerPage<Item>(items: Item[], count: number): Item[] {
+  let bytes = 0
+  const page: Item[] = []
+  for (const item of items.slice(0, count)) {
+    bytes += peerJsonBytes(item) + 1
+    if (bytes > peerPageBytes) {
+      if (page.length === 0) throw new Error('同步資料超過單次傳輸大小。')
+      break
+    }
+    page.push(item)
+  }
+  return page
+}
+
+export async function handlePeerExchange(request: PeerExchangeRequest): Promise<PeerExchangeResponse> {
+  return withStores('readwrite', async (transaction) => {
+    const metadata = transaction.objectStore('metadata')
+    const state = (await requestToPromise<MetadataRecord<PeerState> | undefined>(metadata.get(peerKey)))?.value
+    if (!state || state.role !== 'listener') throw new Error('未設定接聽端。')
+    if (!request || request.bootstrapId !== state.bootstrapId || !Number.isSafeInteger(request.cursor) ||
+      request.cursor < 0 || request.cursor > state.journal.length || !Array.isArray(request.operations) || request.operations.length > 100) {
+      throw new Error('同步資料格式錯誤。')
+    }
+    const previousLength = state.journal.length
+    const previousSnapshot = state.canonical
+    for (const operation of request.operations) {
+      if (!operation || typeof operation.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(operation.id) ||
+        !Array.isArray(operation.changes) || !operation.changes.length || operation.changes.length > 10000 ||
+        peerJsonBytes(operation) > peerOperationBytes) throw new Error('同步操作格式錯誤。')
+      if (Object.hasOwn(state.receipts, operation.id)) continue
+      const applied = applyPeerOperation(state.canonical, operation)
+      state.canonical = applied.snapshot
+      if (applied.conflict) {
+        const conflict = { ...applied.conflict, local: conflictRecords(state.canonical, operation.changes) }
+        state.conflicts.push(conflict)
+        state.journal.push({ kind: 'conflict', conflict })
+      } else {
+        state.journal.push({ kind: 'applied', operation })
+      }
+      state.receipts[operation.id] = state.journal.length
+    }
+    if (state.journal.length !== previousLength) {
+      state.optimistic = state.canonical
+      if (state.canonical !== previousSnapshot) writePeerSnapshot(transaction, state.canonical)
+      metadata.put({ key: peerKey, value: state })
+    }
+    const entries = takePeerPage(state.journal.slice(request.cursor, request.cursor + 500), 500)
+    const cursor = request.cursor + entries.length
+    const acknowledged = request.operations.filter((operation) => state.receipts[operation.id] <= cursor).map((operation) => operation.id)
+    return { bootstrapId: state.bootstrapId, cursor, entries, acknowledged, hasMore: cursor < state.journal.length }
+  })
+}
+
+export async function applyPeerExchange(response: PeerExchangeResponse): Promise<void> {
+  await withStores('readwrite', async (transaction) => {
+    const metadata = transaction.objectStore('metadata')
+    const state = (await requestToPromise<MetadataRecord<PeerState> | undefined>(metadata.get(peerKey)))?.value
+    if (!state || state.role !== 'connector') throw new Error('未設定連線端。')
+    if (!response || response.bootstrapId !== state.bootstrapId || !Array.isArray(response.entries) ||
+      !Array.isArray(response.acknowledged) || response.acknowledged.some((id) => typeof id !== 'string') ||
+      response.cursor !== state.cursor + response.entries.length) throw new Error('同步回應格式錯誤。')
+    if (!response.entries.length && !response.acknowledged.length) return
+    let canonical = state.canonical
+    const conflicts = new Map(state.conflicts.map((conflict) => [conflict.id, conflict]))
+    for (const entry of response.entries) {
+      if (entry.kind === 'conflict') {
+        conflicts.set(entry.conflict.id, entry.conflict)
+        continue
+      }
+      if (entry.kind === 'resolved') conflicts.delete(entry.id)
+      else if (entry.kind !== 'applied') throw new Error('同步回應格式錯誤。')
+      if (entry.operation) {
+        const applied = applyPeerOperation(canonical, entry.operation)
+        if (applied.conflict) throw new Error('同步紀錄不一致，請重試。')
+        canonical = applied.snapshot
+      }
+    }
+    state.canonical = canonical
+    state.cursor = response.cursor
+    let optimistic = canonical
+    const acknowledged = new Set(response.acknowledged)
+    const pending = state.pending.filter((operation) => !acknowledged.has(operation.id))
+    for (const operation of pending) {
+      const applied = applyPeerOperation(optimistic, operation)
+      if (!applied.conflict) optimistic = applied.snapshot
+    }
+    state.conflicts = [...conflicts.values()]
+    state.pending = pending
+    state.optimistic = optimistic
+    writePeerSnapshot(transaction, optimistic)
+    metadata.put({ key: peerKey, value: state })
+  })
+}
+
+export async function listPeerConflicts(): Promise<PeerConflict[]> {
+  return (await getPeerState())?.conflicts ?? []
+}
+
+function conflictRecords(snapshot: PeerSnapshot, changes: PeerChange[]): (PeerRecord | null)[] {
+  return changes.flatMap((change) => {
+    const current = snapshot[change.collection].find((record) => record.id === change.id) ?? null
+    const tag = change.collection === 'tags' ? change.after as Tag | null : null
+    const existing = tag && snapshot.tags.find((item) => item.id !== tag.id && item.name.trim().toLowerCase() === tag.name.trim().toLowerCase())
+    if (!existing) return [current]
+    return current ? [current, existing] : [existing]
+  })
+}
+
+function replacePeerTagReferences(snapshot: PeerSnapshot, removedId: string, replacement?: Tag) {
+  for (const record of [...snapshot.workBlocks, ...snapshot.workBlockGroups]) {
+    const tags = new Map(record.tags.map((tag) => [tag.id, tag]))
+    if (!tags.delete(removedId)) continue
+    if (replacement) tags.set(replacement.id, replacement)
+    record.tags = [...tags.values()]
+  }
+}
+
+function resolveRemoteChanges(base: PeerSnapshot, changes: PeerChange[]): PeerOperation {
+  const proposed = structuredClone(base)
+  for (const { collection, id, after } of changes) {
+    const records = proposed[collection] as PeerRecord[]
+    const index = records.findIndex((record) => record.id === id)
+    if (index >= 0) records.splice(index, 1)
+    if (after) records.push(after)
+  }
+  for (const change of changes) {
+    if (change.collection === 'workBlockGroups' && !change.after) {
+      for (const block of proposed.workBlocks) {
+        if (block.groupId === change.id) block.groupId = null
+      }
+    }
+    if (change.collection !== 'tags') continue
+    if (!change.after) {
+      replacePeerTagReferences(proposed, change.id)
+      continue
+    }
+    const tag = change.after as Tag
+    const duplicate = proposed.tags.find((item) => item.id !== tag.id && item.name.trim().toLowerCase() === tag.name.trim().toLowerCase())
+    if (!duplicate) continue
+    proposed.tags = proposed.tags.filter((item) => item.id !== duplicate.id)
+    replacePeerTagReferences(proposed, duplicate.id, tag)
+  }
+  return { id: crypto.randomUUID(), changes: snapshotChanges(base, proposed) }
+}
+
+export async function resolvePeerConflict(id: string, choice: 'local' | 'remote'): Promise<void> {
+  const resolved = await withStores('readwrite', async (transaction) => {
+    const metadata = transaction.objectStore('metadata')
+    const state = (await requestToPromise<MetadataRecord<PeerState> | undefined>(metadata.get(peerKey)))?.value
+    const conflict = state?.conflicts.find((item) => item.id === id)
+    if (state?.role !== 'listener' || !conflict || !Array.isArray(conflict.remote)) throw new Error('衝突不存在。')
+    let operation: PeerOperation | undefined
+    if (choice === 'remote') {
+      const changes = conflict.remote as PeerChange[]
+      const current = conflictRecords(state.canonical, changes)
+      const shown = conflict.local as (PeerRecord | null)[]
+      if (current.length !== shown.length || current.some((record, index) => comparable(record) !== comparable(shown[index]))) {
+        conflict.local = current
+        state.journal.push({ kind: 'conflict', conflict: { ...conflict } })
+        metadata.put({ key: peerKey, value: state })
+        return false
+      }
+      const replacement = resolveRemoteChanges(state.canonical, changes)
+      if (peerJsonBytes(replacement) > peerPageBytes - 1024) throw new Error('本次變更過大，請分批儲存。')
+      if (replacement.changes.length) {
+        const applied = applyPeerOperation(state.canonical, replacement)
+        if (applied.conflict) throw new Error(applied.conflict.label)
+        state.optimistic = state.canonical = applied.snapshot
+        writePeerSnapshot(transaction, applied.snapshot)
+        operation = replacement
+      }
+    }
+    state.conflicts = state.conflicts.filter((item) => item.id !== id)
+    state.journal.push({ kind: 'resolved', id, operation })
+    metadata.put({ key: peerKey, value: state })
+    return true
+  })
+  if (!resolved) throw new Error('監聽端資料已更新，請核對兩邊版本後再選擇。')
 }

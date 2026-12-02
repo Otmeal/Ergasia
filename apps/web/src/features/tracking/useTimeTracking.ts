@@ -180,7 +180,7 @@ export function useTimeTracking(workspace: WorkspaceData) {
         const { session: next } = await commit(newSession(draft, startedAt, groupId), { block, group, prefillFromGroup: true })
         applyDraft(next!.draft)
         await refreshData()
-        setStatus('已在同組開始新時間區塊。')
+        setStatus(next?.groupId ? '已在同組開始新時間區塊。' : '已開始未歸組的新時間區塊。')
         void runSync()
         return
       }
