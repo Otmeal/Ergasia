@@ -139,3 +139,7 @@ export default defineConfig([
 3. 兩端可離線記錄。A 開著時，B 會定時同步，也可在 B 按「立即同步」。若同一筆資料有衝突，在 A 的設定頁比對並選擇版本。
 
 首次合併的資料上限為 4 MiB。兩端同步已儲存的區塊、計時片段、區塊組與標籤。計時中的狀態與草稿各自留在本機。
+
+### 雙裝置 Docker 測試
+
+在專案根目錄執行 `pnpm test:p2p:docker`。需要可存取的 Docker daemon、Docker Compose 與網路，以下載映像及建置依賴；首次建置會編譯 Linux Tauri 應用程式。測試在隔離的 Compose 內部網路啟動兩個非 root 容器，各有獨立資料卷，結束時刪除本次測試的容器與資料卷。失敗時，記錄、畫面截圖與 HTML 會寫入 `tests/p2p/artifacts/`。

@@ -1,0 +1,24 @@
+services:
+  peer-a:
+    init: true
+    build:
+      context: ../..
+      dockerfile: tests/p2p/Dockerfile
+    image: ergasia-p2p-test
+    volumes:
+      - peer-a-data:/home/tester
+    networks:
+      - peers
+  peer-b:
+    init: true
+    image: ergasia-p2p-test
+    volumes:
+      - peer-b-data:/home/tester
+    networks:
+      - peers
+networks:
+  peers:
+    internal: true
+volumes:
+  peer-a-data:
+  peer-b-data:

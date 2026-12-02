@@ -1,0 +1,12 @@
+.git
+.agents
+.aws
+.codex
+.claude
+**/node_modules
+**/target
+**/dist
+.env
+.env.*
+
+tests/p2p/artifacts
