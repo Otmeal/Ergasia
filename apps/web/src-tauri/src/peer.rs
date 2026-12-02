@@ -1,4 +1,4 @@
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::OsRng, Rng, RngCore};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{Read, Write},
-    net::{TcpListener, TcpStream, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -40,6 +40,9 @@ fn hex(b: &[u8]) -> String {
 fn fingerprint(cert: &[u8]) -> String {
     hex(&Sha256::digest(cert))
 }
+fn normalized_fingerprint(pin: &str) -> String {
+    pin.to_ascii_lowercase().replace(':', "")
+}
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Data {
@@ -47,17 +50,59 @@ struct Data {
     nonce: Option<String>,
     address: Option<String>,
     fingerprint: Option<String>,
+    #[serde(default)]
+    trusted: bool,
+}
+
+fn trusted_fingerprint<'a>(data: &'a Data, address: &str) -> Option<&'a str> {
+    if (data.trusted || data.token.is_some()) && data.address.as_deref() == Some(address) {
+        data.fingerprint.as_deref()
+    } else {
+        None
+    }
 }
 struct Running {
     bind: String,
     stop: Arc<AtomicBool>,
-    code: Option<String>,
     fingerprint: String,
     thread: Option<thread::JoinHandle<()>>,
+}
+struct PairingCode {
+    value: String,
+    created: Instant,
+    failures: u8,
+}
+impl PairingCode {
+    fn new() -> Self {
+        Self {
+            value: format!("{:06}", OsRng.gen_range(0..1_000_000)),
+            created: Instant::now(),
+            failures: 0,
+        }
+    }
+    fn active(&self) -> bool {
+        self.created.elapsed() < Duration::from_secs(300) && self.failures < 5
+    }
+    fn check(&mut self, value: &str) -> Result<()> {
+        if !self.active() {
+            return Err("pairing code expired or blocked".into());
+        }
+        if self.value != value {
+            self.failures += 1;
+            return Err(if self.active() {
+                "invalid pairing code"
+            } else {
+                "pairing code expired or blocked"
+            }
+            .into());
+        }
+        Ok(())
+    }
 }
 #[derive(Default)]
 pub struct Peer {
     running: Mutex<Option<Running>>,
+    code: Mutex<Option<PairingCode>>,
     data: Mutex<()>,
     process_lock: Mutex<Option<fs::File>>,
     pending: Mutex<HashMap<String, mpsc::Sender<Value>>>,
@@ -136,7 +181,7 @@ fn identity(app: &AppHandle) -> Result<Identity> {
     Ok(identity)
 }
 #[derive(Debug)]
-struct PinnedCertificate(String);
+struct PinnedCertificate(Option<String>);
 impl ServerCertVerifier for PinnedCertificate {
     fn verify_server_cert(
         &self,
@@ -146,10 +191,14 @@ impl ServerCertVerifier for PinnedCertificate {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        if fingerprint(end_entity.as_ref()) == self.0 {
-            Ok(ServerCertVerified::assertion())
-        } else {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|pin| fingerprint(end_entity.as_ref()) != *pin)
+        {
             Err(rustls::Error::General("peer fingerprint mismatch".into()))
+        } else {
+            Ok(ServerCertVerified::assertion())
         }
     }
     fn verify_tls12_signature(
@@ -277,19 +326,34 @@ fn authorized(data: &Data, authorization: Option<&String>) -> bool {
     };
     expected.is_some() && authorization == expected.as_ref()
 }
+fn blocking_stream(stream: TcpStream) -> Result<TcpStream> {
+    stream.set_nonblocking(false).map_err(err)?;
+    Ok(stream)
+}
 fn serve(
     app: AppHandle,
     acceptor: Arc<ServerConfig>,
     stream: TcpStream,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    let stream = blocking_stream(stream)?;
     let stream = DeadlineStream {
         stream,
         deadline: Instant::now() + TIMEOUT,
     };
     let connection = ServerConnection::new(acceptor).map_err(err)?;
     let mut s = StreamOwned::new(connection, stream);
-    let (first, headers, n) = read_headers(&mut s)?;
+    let result = serve_request(&app, &mut s, &stop);
+    s.conn.send_close_notify();
+    let close_result = s.flush().map_err(err);
+    result.and(close_result)
+}
+fn serve_request(
+    app: &AppHandle,
+    s: &mut StreamOwned<ServerConnection, DeadlineStream>,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let (first, headers, n) = read_headers(s)?;
     let path = first
         .strip_prefix("POST ")
         .and_then(|v| v.strip_suffix(" HTTP/1.1"))
@@ -300,12 +364,12 @@ fn serve(
     }
     if path != "/peer/v1/pair" {
         if path != "/peer/v1/bootstrap" && path != "/peer/v1/sync" {
-            return response(&mut s, 404, &json!({"error":"not found"}));
+            return response(s, 404, &json!({"error":"not found"}));
         }
         let _g = peer.data.lock().map_err(err)?;
         let d = load(&app)?;
         if !authorized(&d, headers.get("authorization")) {
-            return response(&mut s, 403, &json!({"error":"unauthorized"}));
+            return response(s, 403, &json!({"error":"unauthorized"}));
         }
     }
     if path == "/peer/v1/pair" && n > 4096 {
@@ -328,27 +392,35 @@ fn serve(
             .get("pairingCode")
             .and_then(Value::as_str)
             .ok_or("missing code")?;
-        let mut running = peer.running.lock().map_err(err)?;
-        let running = running.as_mut().ok_or("stopped")?;
+        let running = peer.running.lock().map_err(err)?;
+        running.as_ref().ok_or("stopped")?;
         if d.token.is_some() {
             if d.nonce.as_deref() != Some(nonce) {
-                return response(&mut s, 403, &json!({"error":"already paired"}));
+                return response(s, 403, &json!({"error":"already paired"}));
             }
         } else {
-            if running.code.as_deref() != Some(code) || nonce.len() != 64 {
-                return response(&mut s, 403, &json!({"error":"invalid pairing code"}));
+            let mut pairing = peer.code.lock().map_err(err)?;
+            let result = match pairing.as_mut() {
+                Some(pairing) => pairing.check(code),
+                None => Err("pairing code expired or blocked".into()),
+            };
+            if let Err(error) = result {
+                return response(s, 403, &json!({"error":error}));
+            }
+            if nonce.len() != 64 {
+                return response(s, 403, &json!({"error":"invalid pairing code"}));
             }
             d.token = Some(random(32));
             d.nonce = Some(nonce.to_string());
             save(&app, &d)?;
-            running.code = None;
+            *pairing = None;
         }
-        return response(&mut s, 200, &json!({"token":d.token}));
+        return response(s, 200, &json!({"token":d.token}));
     }
     let route = match path {
         "/peer/v1/bootstrap" => "bootstrap",
         "/peer/v1/sync" => "sync",
-        _ => return response(&mut s, 404, &json!({"error":"not found"})),
+        _ => return response(s, 404, &json!({"error":"not found"})),
     };
     let id = random(16);
     let (tx, rx) = mpsc::channel();
@@ -363,71 +435,58 @@ fn serve(
     }
     let result = rx.recv_timeout(TIMEOUT);
     peer.pending.lock().map_err(err)?.remove(&id);
-    response(&mut s, 200, &result.map_err(err)?)
+    response(s, 200, &result.map_err(err)?)
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenResult {
     fingerprint: String,
     pairing_code: Option<String>,
+    address: String,
 }
-#[tauri::command]
-pub fn peer_listen(app: AppHandle, bind: String) -> Result<ListenResult> {
-    let peer = app.state::<Peer>();
-    lock_process(&app, &peer)?;
-    let _data_guard = peer.data.lock().map_err(err)?;
-    let mut running = peer.running.lock().map_err(err)?;
-    if running
-        .as_ref()
-        .is_some_and(|r| r.stop.load(Ordering::SeqCst))
-    {
-        if let Some(handle) = running.take().and_then(|r| r.thread) {
-            handle.join().map_err(|_| "listener thread failed")?;
-        }
+fn listen_address(bind: &str) -> Result<SocketAddr> {
+    let bind = bind.trim();
+    if bind.is_empty() {
+        return Err("listen address is empty".into());
     }
-    if let Some(r) = running.as_ref() {
-        if r.bind == bind {
-            return Ok(ListenResult {
-                fingerprint: r.fingerprint.clone(),
-                pairing_code: r.code.clone(),
-            });
-        }
-        return Err("already listening on another address".into());
-    }
-    let data = load(&app)?;
-    if data.address.is_some() {
-        return Err("this installation is paired as a client".into());
-    }
-    let listener = TcpListener::bind(&bind).map_err(err)?;
-    listener.set_nonblocking(true).map_err(err)?;
-    let identity = identity(&app)?;
-    let fp = fingerprint(&identity.certificate);
-    let acceptor = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(identity.certificate)],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.private_key)),
-            )
-            .map_err(err)?,
-    );
-    let code = if data.token.is_none() {
-        Some(random(8))
+    let address = if let Ok(ip) = bind.parse::<IpAddr>() {
+        SocketAddr::new(ip, 39443)
     } else {
-        None
+        bind.to_socket_addrs()
+            .map_err(err)?
+            .next()
+            .ok_or("invalid listen address")?
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    *running = Some(Running {
-        bind,
-        stop: stop.clone(),
-        code: code.clone(),
-        fingerprint: fp.clone(),
-        thread: None,
-    });
+    if address.port() == 0 {
+        return Err("listen port must not be zero".into());
+    }
+    Ok(address)
+}
+fn open_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn listener_may_overlap(old: &str, address: SocketAddr, error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+    matches!(error.kind(), AddrInUse | PermissionDenied)
+        && old.parse::<SocketAddr>().is_ok_and(|old| {
+            old.port() == address.port()
+                && (old.ip().is_unspecified() || address.ip().is_unspecified())
+        })
+}
+
+fn start_listener(
+    app: &AppHandle,
+    listener: TcpListener,
+    acceptor: Arc<ServerConfig>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
     let app = app.clone();
     let thread_stop = stop.clone();
     let active = Arc::new(AtomicUsize::new(0));
-    let handle = thread::spawn(move || {
+    thread::spawn(move || {
         while !thread_stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
@@ -457,11 +516,135 @@ pub fn peer_listen(app: AppHandle, bind: String) -> Result<ListenResult> {
             }
         }
         thread_stop.store(true, Ordering::SeqCst);
+    })
+}
+#[tauri::command]
+pub fn peer_listen(
+    app: AppHandle,
+    bind: String,
+    replace: Option<bool>,
+    renew_code: Option<bool>,
+) -> Result<ListenResult> {
+    let address = listen_address(&bind)?;
+    let peer = app.state::<Peer>();
+    lock_process(&app, &peer)?;
+    let _data_guard = peer.data.lock().map_err(err)?;
+    let mut running = peer.running.lock().map_err(err)?;
+    if running
+        .as_ref()
+        .is_some_and(|r| r.stop.load(Ordering::SeqCst))
+    {
+        if let Some(handle) = running.take().and_then(|r| r.thread) {
+            handle.join().map_err(|_| "listener thread failed")?;
+        }
+    }
+    let data = load(&app)?;
+    let mut pairing = peer.code.lock().map_err(err)?;
+    if data.token.is_none()
+        && (pairing.is_none()
+            || (renew_code.unwrap_or(false) && pairing.as_ref().is_some_and(|c| !c.active())))
+    {
+        let mut next = PairingCode::new();
+        while pairing
+            .as_ref()
+            .is_some_and(|current| current.value == next.value)
+        {
+            next = PairingCode::new();
+        }
+        *pairing = Some(next);
+    }
+    let visible_code = pairing
+        .as_ref()
+        .filter(|c| c.active())
+        .map(|c| c.value.clone());
+    if let Some(r) = running.as_ref() {
+        if r.bind == address.to_string() {
+            return Ok(ListenResult {
+                fingerprint: r.fingerprint.clone(),
+                pairing_code: if data.token.is_none() {
+                    visible_code
+                } else {
+                    None
+                },
+                address: r.bind.clone(),
+            });
+        }
+        if !replace.unwrap_or(false) {
+            return Err("already listening on another address".into());
+        }
+    }
+    if data.address.is_some() {
+        return Err("this installation is paired as a client".into());
+    }
+    let identity = identity(&app)?;
+    let fp = fingerprint(&identity.certificate);
+    let acceptor = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(identity.certificate)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.private_key)),
+            )
+            .map_err(err)?,
+    );
+    // Binding first avoids interrupting the existing listener except for overlapping endpoints.
+    let first_attempt = open_listener(address);
+    let listener = match first_attempt {
+        Ok(listener) => {
+            if let Some(mut old) = running.take() {
+                old.stop.store(true, Ordering::SeqCst);
+                if let Some(handle) = old.thread.take() {
+                    handle.join().map_err(|_| "listener thread failed")?;
+                }
+            }
+            listener
+        }
+        Err(first_error)
+            if running
+                .as_ref()
+                .is_some_and(|old| listener_may_overlap(&old.bind, address, &first_error)) =>
+        {
+            let mut old = running.take().unwrap();
+            old.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = old.thread.take() {
+                handle.join().map_err(|_| "listener thread failed")?;
+            }
+            match open_listener(address) {
+                Ok(listener) => listener,
+                Err(e) => {
+                    match listen_address(&old.bind).and_then(|old_address| open_listener(old_address).map_err(err)) {
+                        Ok(listener) => {
+                            let stop = Arc::new(AtomicBool::new(false));
+                            old.thread = Some(start_listener(&app, listener, acceptor.clone(), stop.clone()));
+                            old.stop = stop;
+                            *running = Some(old);
+                            return Err(format!("cannot listen on {address}: {e}; previous listener restored"));
+                        }
+                        Err(restore) => return Err(format!("cannot listen on {address}: {e}; failed to restore previous listener: {restore}")),
+                    }
+                }
+            }
+        }
+        Err(e) => return Err(format!("cannot listen on {address}: {e}")),
+    };
+    let actual = listener.local_addr().map_err(err)?.to_string();
+    let code = if data.token.is_none() {
+        visible_code
+    } else {
+        None
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = start_listener(&app, listener, acceptor, stop.clone());
+    *running = Some(Running {
+        bind: actual.clone(),
+        stop,
+        fingerprint: fp.clone(),
+        thread: Some(handle),
     });
-    running.as_mut().unwrap().thread = Some(handle);
     Ok(ListenResult {
         fingerprint: fp,
         pairing_code: code,
+        address: actual,
     })
 }
 #[tauri::command]
@@ -474,7 +657,10 @@ pub fn peer_stop(app: AppHandle) -> Result<()> {
     }
     Ok(())
 }
-fn call(address: &str, fp: &str, route: &str, body: &Value, token: Option<&str>) -> Result<Value> {
+fn connect_tls(
+    address: &str,
+    pin: Option<&str>,
+) -> Result<StreamOwned<ClientConnection, DeadlineStream>> {
     let addr = address
         .to_socket_addrs()
         .map_err(err)?
@@ -488,7 +674,7 @@ fn call(address: &str, fp: &str, route: &str, body: &Value, token: Option<&str>)
     let config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedCertificate(
-            fp.to_ascii_lowercase().replace(':', ""),
+            pin.map(normalized_fingerprint),
         )))
         .with_no_client_auth();
     let connection = ClientConnection::new(
@@ -502,6 +688,11 @@ fn call(address: &str, fp: &str, route: &str, body: &Value, token: Option<&str>)
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock).map_err(err)?;
     }
+    Ok(s)
+}
+
+fn call(address: &str, fp: &str, route: &str, body: &Value, token: Option<&str>) -> Result<Value> {
+    let mut s = connect_tls(address, Some(fp))?;
     let data = serde_json::to_vec(body).map_err(err)?;
     if data.len() > MAX_BODY {
         return Err("body too large".into());
@@ -512,12 +703,87 @@ fn call(address: &str, fp: &str, route: &str, body: &Value, token: Option<&str>)
     }
     write!(s, "\r\n").map_err(err)?;
     s.write_all(&data).map_err(err)?;
-    let (status, _, body) = read_http(&mut s)?;
+    let reply = read_http(&mut s).map_err(|e| {
+        format!("peer reply interrupted or invalid: {e}; check the peer connection and retry")
+    });
+    s.conn.send_close_notify();
+    let _ = s.flush();
+    let (status, _, body) = reply?;
     let value: Value = serde_json::from_slice(&body).map_err(err)?;
     if !status.starts_with("HTTP/1.1 200 ") {
         return Err(value.to_string());
     }
     Ok(value)
+}
+#[derive(Serialize)]
+pub struct ProbeResult {
+    fingerprint: String,
+    trusted: bool,
+}
+
+fn probe(address: &str, pin: Option<&str>) -> Result<String> {
+    let mut stream = connect_tls(address, pin)?;
+    let digest = stream
+        .conn
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|cert| fingerprint(cert.as_ref()))
+        .ok_or("missing peer certificate")?;
+    stream.conn.send_close_notify();
+    let _ = stream.flush();
+    Ok(digest)
+}
+
+#[tauri::command]
+pub async fn peer_probe(app: AppHandle, address: String) -> Result<ProbeResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let peer = app.state::<Peer>();
+        lock_process(&app, &peer)?;
+        let data = {
+            let _guard = peer.data.lock().map_err(err)?;
+            load(&app)?
+        };
+        let pin = trusted_fingerprint(&data, &address);
+        let fingerprint = probe(&address, pin)?;
+        Ok(ProbeResult {
+            fingerprint,
+            trusted: pin.is_some(),
+        })
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
+pub fn peer_set_address(app: AppHandle, address: String) -> Result<String> {
+    let address = address.trim().to_string();
+    if address.is_empty() || address.chars().any(char::is_whitespace) {
+        return Err("invalid peer address".into());
+    }
+    let (_, port) = address
+        .rsplit_once(':')
+        .ok_or("peer address must include a port")?;
+    if port.parse::<u16>().ok().filter(|p| *p != 0).is_none() {
+        return Err("invalid peer port".into());
+    }
+    if address.starts_with('[') {
+        address.parse::<SocketAddr>().map_err(err)?;
+    } else if address.matches(':').count() != 1 || address.starts_with(':') {
+        return Err("invalid peer address; bracket IPv6 addresses".into());
+    }
+    let peer = app.state::<Peer>();
+    lock_process(&app, &peer)?;
+    let _guard = peer.data.lock().map_err(err)?;
+    let mut data = load(&app)?;
+    if data.address.is_none()
+        || data.token.is_none()
+        || data.nonce.is_none()
+        || data.fingerprint.is_none()
+    {
+        return Err("not paired as a connector".into());
+    }
+    data.address = Some(address.clone());
+    save(&app, &data)?;
+    Ok(address)
 }
 #[tauri::command]
 pub async fn peer_pair(
@@ -526,6 +792,10 @@ pub async fn peer_pair(
     fingerprint: String,
     pairing_code: String,
 ) -> Result<()> {
+    let fingerprint = normalized_fingerprint(&fingerprint);
+    if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("invalid fingerprint".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let peer = app.state::<Peer>();
         lock_process(&app, &peer)?;
@@ -535,18 +805,33 @@ pub async fn peer_pair(
         {
             return Err("this installation is a listener".into());
         }
-        if d.address.as_deref() != Some(&address)
-            || d.fingerprint.as_deref() != Some(&fingerprint)
-            || d.nonce.is_none()
-        {
+        if d.token.is_some() && d.address.as_deref() != Some(&address) {
+            return Err("already paired as a connector".into());
+        }
+        let trusted = trusted_fingerprint(&d, &address);
+        if trusted.is_some_and(|fp| normalized_fingerprint(fp) != fingerprint) {
+            return Err("peer fingerprint mismatch".into());
+        }
+        if d.token.is_some() {
+            return trusted
+                .map(|_| ())
+                .ok_or_else(|| "missing trusted certificate".into());
+        }
+        let same_peer = d.address.as_deref() == Some(&address)
+            && d.fingerprint
+                .as_ref()
+                .is_some_and(|fp| normalized_fingerprint(fp) == fingerprint);
+        if !same_peer || d.nonce.is_none() {
             d = Data {
                 address: Some(address.clone()),
                 fingerprint: Some(fingerprint.clone()),
                 nonce: Some(random(32)),
                 token: None,
+                trusted: true,
             };
-            save(&app, &d)?;
         }
+        d.trusted = true;
+        save(&app, &d)?;
         let v = call(
             &address,
             &fingerprint,
@@ -573,8 +858,10 @@ pub async fn peer_request(app: AppHandle, route: String, body: Value) -> Result<
     tauri::async_runtime::spawn_blocking(move || {
         let peer = app.state::<Peer>();
         lock_process(&app, &peer)?;
-        let _g = peer.data.lock().map_err(err)?;
-        let d = load(&app)?;
+        let d = {
+            let _guard = peer.data.lock().map_err(err)?;
+            load(&app)?
+        };
         let v = call(
             d.address.as_deref().ok_or("not paired")?,
             d.fingerprint.as_deref().ok_or("not paired")?,
@@ -608,6 +895,45 @@ pub fn peer_respond(state: State<'_, Peer>, request_id: String, response: Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn listen_addresses_accept_default_and_explicit_ports() {
+        assert_eq!(
+            listen_address("127.0.0.1").unwrap().to_string(),
+            "127.0.0.1:39443"
+        );
+        assert_eq!(listen_address("::1").unwrap().to_string(), "[::1]:39443");
+        assert_eq!(
+            listen_address("[::1]:1234").unwrap().to_string(),
+            "[::1]:1234"
+        );
+        assert!(listen_address("").is_err());
+        assert!(listen_address("127.0.0.1:0").is_err());
+    }
+    #[test]
+    fn accepted_nonblocking_stream_waits_for_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let writer = thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            stream.write_all(b"x").unwrap();
+        });
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut stream = blocking_stream(stream).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+        writer.join().unwrap();
+    }
+    #[test]
+    fn rejects_truncated_http_body() {
+        let mut reply = &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}"[..];
+        assert!(read_http(&mut reply).is_err());
+    }
     #[test]
     fn rejects_ambiguous_and_oversized_http() {
         let mut duplicate =
@@ -654,6 +980,88 @@ mod tests {
         );
         assert!(result.is_err());
         server.join().unwrap();
+    }
+    #[test]
+    fn probe_only_handshakes_and_checks_known_pin() {
+        let generated = rcgen::generate_simple_self_signed(vec!["ergasia-peer".into()]).unwrap();
+        let expected = fingerprint(generated.cert.der());
+        let config = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![generated.cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                        generated.key_pair.serialize_der(),
+                    )),
+                )
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let stream = blocking_stream(stream).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut tls =
+                    StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), stream);
+                let mut bytes = [0; 128];
+                assert!(!matches!(tls.read(&mut bytes), Ok(n) if n > 0));
+            }
+        });
+        assert_eq!(probe(&address, None).unwrap(), expected);
+        assert_eq!(probe(&address, Some(&expected)).unwrap(), expected);
+        assert!(probe(&address, Some(&"00".repeat(32)))
+            .unwrap_err()
+            .contains("peer fingerprint mismatch"));
+        server.join().unwrap();
+    }
+    #[test]
+    fn pairing_code_expires_and_blocks_after_five_failures() {
+        let mut code = PairingCode::new();
+        assert_eq!(code.value.len(), 6);
+        for _ in 0..4 {
+            assert_eq!(code.check("wrong").unwrap_err(), "invalid pairing code");
+        }
+        assert_eq!(
+            code.check("wrong").unwrap_err(),
+            "pairing code expired or blocked"
+        );
+        let value = code.value.clone();
+        assert_eq!(
+            code.check(&value).unwrap_err(),
+            "pairing code expired or blocked"
+        );
+        let mut expired = PairingCode::new();
+        expired.created -= Duration::from_secs(300);
+        let value = expired.value.clone();
+        assert_eq!(
+            expired.check(&value).unwrap_err(),
+            "pairing code expired or blocked"
+        );
+    }
+    #[test]
+    fn only_confirmed_or_paired_endpoints_have_a_trusted_fingerprint() {
+        let mut data: Data = serde_json::from_value(json!({
+            "address": "peer-a:39443",
+            "fingerprint": "existing-fingerprint"
+        }))
+        .unwrap();
+        assert_eq!(trusted_fingerprint(&data, "peer-a:39443"), None);
+        data.trusted = true;
+        assert_eq!(
+            trusted_fingerprint(&data, "peer-a:39443"),
+            Some("existing-fingerprint")
+        );
+        assert_eq!(trusted_fingerprint(&data, "peer-b:39443"), None);
+        data.trusted = false;
+        data.token = Some("existing-token".into());
+        assert_eq!(
+            trusted_fingerprint(&data, "peer-a:39443"),
+            Some("existing-fingerprint")
+        );
     }
     #[test]
     fn connection_guard_releases_capacity() {

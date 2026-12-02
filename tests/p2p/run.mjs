@@ -45,8 +45,10 @@ async function input(peer, label, value) {
 }
 async function setInput(peer, using, selector, value) {
   const id = await find(peer, using, selector)
-  call(peer, 'POST', `/element/${id}/clear`, {})
+  // Select the current text so typing fires the input events React uses.
+  script(peer, 'arguments[0].focus(); arguments[0].select()', [{ [elementKey]: id }])
   call(peer, 'POST', `/element/${id}/value`, { text: value })
+  await until(`${peer}: ${selector} value updated`, () => call(peer, 'GET', `/element/${id}/property/value`) === value)
 }
 function script(peer, source, args = []) { return call(peer, 'POST', '/execute/sync', { script: source, args }) }
 async function text(peer, selector) {
@@ -135,21 +137,46 @@ try {
   await click('peer-a', '開啟監聽')
   const fingerprint = await text('peer-a', '[data-peer-fingerprint]')
   const code = await text('peer-a', '[data-peer-code]')
+  if (!/^\d{6}$/.test(code)) throw new Error(`配對碼應為六位數：${code}`)
+  if (script('peer-b', 'return [...document.querySelectorAll("label")].some(label => label.querySelector("span")?.textContent?.trim() === "憑證指紋")')) throw new Error('連線端不應要求手動輸入憑證指紋')
   const unauthorized = compose('exec', '-T', 'peer-b', 'curl', '-ksS', '-o', '/dev/null', '-w', '%{http_code}',
     '-H', 'Content-Type: application/json', '--data-binary', '{}', 'https://peer-a:39443/peer/v1/sync')
   if (unauthorized !== '403') throw new Error(`未配對請求應回 403，實際為 ${unauthorized}`)
-  await input('peer-b', '對方位址', 'peer-a:39443')
-  await input('peer-b', '憑證指紋', `${fingerprint[0] === '0' ? '1' : '0'}${fingerprint.slice(1)}`)
+  await input('peer-b', '對方位址', 'invalid address')
   await input('peer-b', '配對碼', code)
   await click('peer-b', '配對並預覽')
   await text('peer-b', '[role=alert]')
-  await input('peer-b', '憑證指紋', fingerprint)
+  await input('peer-b', '對方位址', 'peer-a:39443')
+  await click('peer-b', '配對並預覽')
+  await text('peer-b', 'dialog[open]')
+  if (!script('peer-b', 'return document.querySelector("dialog[open]")?.getAttribute("aria-modal") === "true"')) throw new Error('憑證確認對話框應標示為 modal')
+  await has('peer-b', fingerprint)
+  await click('peer-b', '取消')
+  await until('取消後關閉確認對話框', () => !script('peer-b', 'return document.querySelector("dialog[open]")'))
+  if (await text('peer-a', '[data-peer-code]') !== code || loadSnapshot('peer-a', 'metadata').some((item) => item.key === 'ergasia.peer.state' && item.value?.role)) {
+    throw new Error('取消信任後不應消耗配對碼或建立配對狀態')
+  }
   await input('peer-b', '配對碼', code === '000000' ? '111111' : '000000')
   await click('peer-b', '配對並預覽')
-  await text('peer-b', '[role=alert]')
-  await input('peer-b', '配對碼', code)
+  await text('peer-b', 'dialog[open]')
+  await click('peer-b', '信任並配對')
+  await has('peer-b', '配對碼不正確')
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await click('peer-b', '配對並預覽')
+    await text('peer-b', '[role=alert]')
+    if (script('peer-b', 'return document.querySelector("dialog[open]") !== null')) throw new Error('已信任的端點重試時不應再次要求確認憑證')
+  }
+  await has('peer-b', '配對碼已失效')
+  await click('peer-a', '顯示配對資訊')
+  const renewed = await until('監聽端取得新配對碼', () => {
+    const value = script('peer-a', 'return document.querySelector("[data-peer-code]")?.textContent?.trim()')
+    return value !== code && /^\d{6}$/.test(value) ? value : undefined
+  })
+  await input('peer-b', '配對碼', renewed)
   await click('peer-b', '配對並預覽')
   await click('peer-b', '確認合併')
+  if (script('peer-b', 'return document.querySelector("dialog[open]") !== null')) throw new Error('已信任的端點重試時不應再次要求確認憑證')
+  await until('初次合併後不再顯示配對碼', () => !script('peer-a', 'return document.querySelector("[data-peer-code]")'))
   await click('peer-a', '標籤')
   await has('peer-a', '裝置乙原有標籤')
   await click('peer-b', '標籤')
@@ -300,6 +327,70 @@ try {
       !loadSnapshot(peer, 'workBlocks').some((item) => item.tags.some((tag) => tag.name === '待刪除的標籤')))
   }
   console.log('刪除衝突解決後，兩端皆清除標籤參照')
+
+  const aContainer = compose('ps', '-q', 'peer-a')
+  const aIp = docker('inspect', '-f', `{{with index .NetworkSettings.Networks "${project}_peers"}}{{.IPAddress}}{{end}}`, aContainer)
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(aIp)) throw new Error(`找不到甲端 IPv4：${aIp}`)
+  await input('peer-a', '監聽位址', aIp)
+  await click('peer-a', '儲存監聽位址')
+  await until('同一埠由萬用位址改綁指定 IP', () => script('peer-a', "return document.querySelector('.peer-settings output')?.value") === `${aIp}:39443`)
+  await tag('peer-b', '同埠換址後同步')
+  await click('peer-b', '設定')
+  await click('peer-b', '立即同步')
+  await click('peer-a', '標籤')
+  await has('peer-a', '同埠換址後同步')
+  await click('peer-a', '設定')
+
+  const newAddress = `${aIp}:39444`
+  const credentials = () => JSON.parse(compose('exec', '-T', 'peer-b', 'cat', '/home/tester/.local/share/com.ergasia.desktop/peer/credentials.json'))
+  const beforeCredentials = credentials()
+  await input('peer-a', '監聽位址', newAddress)
+  await click('peer-a', '儲存監聽位址')
+  await input('peer-b', '對方位址', newAddress)
+  await click('peer-b', '儲存對方位址')
+  await until('乙端儲存新位址', () => credentials().address === newAddress)
+  const afterCredentials = credentials()
+  if (!beforeCredentials.token || !beforeCredentials.fingerprint || afterCredentials.token !== beforeCredentials.token || afterCredentials.fingerprint !== beforeCredentials.fingerprint) {
+    throw new Error('更改對方位址後應保留原有憑證指紋及權杖')
+  }
+  await tag('peer-b', '換址後同步')
+  await click('peer-b', '設定')
+  await click('peer-b', '立即同步')
+  await click('peer-a', '標籤')
+  await has('peer-a', '換址後同步')
+
+  await click('peer-a', '設定')
+  await input('peer-a', '監聽位址', '127.0.0.1:4444')
+  await click('peer-a', '儲存監聽位址')
+  await text('peer-a', '[role=alert]')
+  await tag('peer-b', '綁定失敗後同步')
+  await click('peer-b', '設定')
+  await click('peer-b', '立即同步')
+  await click('peer-a', '標籤')
+  await has('peer-a', '綁定失敗後同步')
+
+  for (const peer of sessions.keys()) call(peer, 'DELETE', '')
+  sessions.clear()
+  // Restart the apps while keeping each container's configured IPv4 address.
+  await start('peer-a')
+  await start('peer-b')
+  for (const peer of ['peer-a', 'peer-b']) {
+    await click(peer, '標籤')
+    await has(peer, '換址後同步')
+    await has(peer, '綁定失敗後同步')
+    await click(peer, '設定')
+  }
+  for (const [peer, label] of [['peer-a', '監聽位址'], ['peer-b', '對方位址']]) {
+    await until(`${peer}: 重啟後保留位址`, () => script(peer, `return [...document.querySelectorAll('label')].find(label => label.querySelector('span')?.textContent?.trim() === arguments[0])?.querySelector('input')?.value`, [label]) === newAddress)
+  }
+  const restartedCredentials = credentials()
+  if (restartedCredentials.token !== beforeCredentials.token || restartedCredentials.fingerprint !== beforeCredentials.fingerprint) throw new Error('重啟後應保留原有憑證指紋及權杖')
+  await tag('peer-b', '換址重啟後同步')
+  await click('peer-b', '設定')
+  await click('peer-b', '立即同步')
+  await click('peer-a', '標籤')
+  await has('peer-a', '換址重啟後同步')
+  console.log('配對後換址、失敗保留監聽及重啟同步完成')
 } catch (error) {
   mkdirSync('tests/p2p/artifacts', { recursive: true })
   try { writeFileSync('tests/p2p/artifacts/compose.log', compose('logs', '--no-color')) } catch {}

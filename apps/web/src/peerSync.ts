@@ -28,7 +28,7 @@ import { previewPeerBootstrap, validatePeerSnapshot, type PeerBootstrapChoice, t
 export const peerChangeEvent = 'ergasia:peer-change'
 const maxBootstrapBytes = 4 * 1024 * 1024
 
-type ListenerDetails = { fingerprint: string; pairingCode: string | null }
+type ListenerDetails = { fingerprint: string; pairingCode: string | null; address: string }
 type BootstrapCommit = {
   action: 'commit'
   id: string
@@ -45,7 +45,8 @@ export type PeerPreview = { listener: PeerSnapshot; connector: PeerSnapshot }
 export type PendingPeerBootstrap = { address: string; request: BootstrapCommit }
 
 let registration: Promise<unknown> | undefined
-let listening: Promise<ListenerDetails> | undefined
+let listenerOperation: Promise<unknown> = Promise.resolve()
+let listenerDetails: ListenerDetails | undefined
 let exchanging: Promise<SyncOutcome | null> | undefined
 let completing: Promise<boolean> | undefined
 
@@ -60,7 +61,18 @@ export function canUsePeerSync(): boolean {
 }
 
 export function peerError(error: unknown): string {
-  return error instanceof Error ? error.message : typeof error === 'string' ? error : '裝置同步失敗。'
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '裝置同步失敗。'
+  if (/fingerprint mismatch|certificate.*(mismatch|changed)/i.test(message)) return '對方憑證指紋不符，連線已中止。請核對原先信任的裝置。'
+  if (message.includes('pairing code expired or blocked')) return '配對碼已失效。請在監聽端按「顯示配對資訊」取得新碼。'
+  if (message.includes('invalid pairing code')) return '配對碼不正確。'
+  return /unexpected eof|unexpected end of file|peer closed connection without sending tls close_notify|peer reply interrupted or invalid|tls.*(closed|truncat)/i.test(message)
+    ? '安全連線意外中斷，請確認對方位址、監聽狀態及網路連線。' : message
+}
+
+function withListenerOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const result = listenerOperation.then(operation, operation)
+  listenerOperation = result.catch(() => undefined)
+  return result
 }
 
 function notifyPeerChange() {
@@ -131,33 +143,48 @@ async function handleBootstrap(body: unknown): Promise<BootstrapReply> {
   return snapshot ? { kind: 'committed', snapshot } : readReceipt()
 }
 
-async function ensureListening(bind: string): Promise<ListenerDetails> {
+async function ensureListening(bind: string, replace = false, renewCode = false): Promise<ListenerDetails> {
   // Register the IPC handler before Rust can accept authenticated requests.
   await registerListener()
-  listening ??= invoke<ListenerDetails>('peer_listen', { bind }).finally(() => { listening = undefined })
-  return listening
+  const previousAddress = listenerDetails?.address
+  listenerDetails = await invoke<ListenerDetails>('peer_listen', { bind, replace, renewCode })
+  if (listenerDetails.address !== previousAddress) notifyPeerChange()
+  return listenerDetails
 }
 
 export async function openPeerListener(bind: string): Promise<ListenerDetails> {
-  const address = bind.trim()
-  const current = await getPeerState()
-  if (current?.role === 'connector' || await getMetadata(connectorKey) || await getMetadata(bootstrapKey)) {
-    throw new Error('本機已選用連線端。')
-  }
-  const previous = await getMetadata<string>(listenerKey)
-  await setMetadata(listenerKey, address)
-  try {
-    return await ensureListening(address)
-  } catch (error: unknown) {
-    await setMetadata(listenerKey, previous)
-    throw error
-  }
+  return withListenerOperation(async () => {
+    const address = bind.trim()
+    const current = await getPeerState()
+    if (current?.role === 'connector' || await getMetadata(connectorKey) || await getMetadata(bootstrapKey)) {
+      throw new Error('本機已選用連線端。')
+    }
+    const previous = await getMetadata<string>(listenerKey) ?? current?.bind
+    const details = await ensureListening(address, true, true)
+    try {
+      await setMetadata(listenerKey, details.address)
+    } catch (error: unknown) {
+      if (previous && previous !== details.address) {
+        await ensureListening(previous, true)
+      } else if (!previous) {
+        await invoke('peer_stop')
+        listenerDetails = undefined
+      }
+      throw error
+    }
+    notifyPeerChange()
+    return details
+  })
 }
 
 export async function closePeerListener() {
-  if (await getPeerState()) throw new Error('本機已完成裝置配對。')
-  await invoke('peer_stop')
-  await setMetadata(listenerKey, null)
+  await withListenerOperation(async () => {
+    if (await getPeerState()) throw new Error('本機已完成裝置配對。')
+    await invoke('peer_stop')
+    listenerDetails = undefined
+    await setMetadata(listenerKey, null)
+    notifyPeerChange()
+  })
 }
 
 export async function getPeerSettings() {
@@ -165,7 +192,21 @@ export async function getPeerSettings() {
     getPeerState(), getMetadata<string>(listenerKey), getMetadata<string>(connectorKey),
     getMetadata<PendingPeerBootstrap>(bootstrapKey), listPeerConflicts(),
   ])
-  return { state, bind, address, pending, conflicts }
+  return { state, bind: bind ?? state?.bind, address: address ?? state?.address, pending, conflicts, listenerDetails }
+}
+
+export async function setPeerAddress(address: string) {
+  const state = await getPeerState()
+  const previous = await getMetadata<string>(connectorKey) ?? state?.address
+  if (!previous || state?.role === 'listener') throw new Error('本機尚未完成連線端配對。')
+  const endpoint = await invoke<string>('peer_set_address', { address: address.trim() })
+  try {
+    await setMetadata(connectorKey, endpoint)
+  } catch (error: unknown) {
+    if (previous !== endpoint) await invoke('peer_set_address', { address: previous })
+    throw error
+  }
+  notifyPeerChange()
 }
 
 export async function loadPeerPreview(): Promise<PeerPreview> {
@@ -176,6 +217,10 @@ export async function loadPeerPreview(): Promise<PeerPreview> {
   if (remote?.kind === 'too-large') throw new Error('監聽端資料超過首次合併的傳輸上限。')
   if (remote?.kind !== 'snapshot' || validatePeerSnapshot(remote.snapshot)) throw new Error('接收到無效的裝置資料。')
   return { listener: remote.snapshot, connector }
+}
+
+export async function probePeer(address: string): Promise<{ fingerprint: string; trusted: boolean }> {
+  return invoke('peer_probe', { address: address.trim() })
 }
 
 export async function pairPeer(address: string, fingerprint: string, pairingCode: string): Promise<PeerPreview> {
@@ -218,7 +263,8 @@ export function resumePeerBootstrap(): Promise<boolean> {
 async function completePeerBootstrap(): Promise<boolean> {
   const pending = await getMetadata<PendingPeerBootstrap>(bootstrapKey)
   if (!pending) return false
-  const { address, request } = pending
+  const { request } = pending
+  const address = await getMetadata<string>(connectorKey) ?? pending.address
   const result = await invoke<BootstrapReply>('peer_request', { route: 'bootstrap', body: request })
   if (result.kind === 'stale' || result.kind === 'unresolved' || result.kind === 'too-large') {
     await releasePeerBootstrap(request.id)
@@ -262,8 +308,12 @@ async function exchangePeerData(): Promise<SyncOutcome | null> {
       const snapshot = await loadLocalData()
       return { status: 'synced', snapshot, pendingCount: snapshot.pendingCount, failedCount: 0 }
     }
-    const bind = state?.bind ?? await getMetadata<string>(listenerKey)
-    if (bind) await ensureListening(bind)
+    const bind = await withListenerOperation(async () => {
+      const current = await getPeerState()
+      const configured = await getMetadata<string>(listenerKey) ?? current?.bind
+      if (configured) await ensureListening(configured)
+      return configured
+    })
     if (!state && !bind && !await getMetadata(connectorKey)) return null
     const snapshot = await loadLocalData()
     return { status: 'synced', snapshot, pendingCount: snapshot.pendingCount, failedCount: 0 }

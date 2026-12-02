@@ -127,6 +127,13 @@
   overflow-wrap: anywhere;
 }
 
+.peer-settings > dialog.modal-card {
+  width: min(460px, calc(100% - 32px));
+  margin: auto;
+  padding: 20px;
+  color: inherit;
+}
+
 .editor-surface {
   position: sticky;
   top: 18px;

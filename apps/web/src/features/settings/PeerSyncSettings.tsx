@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { previewPeerBootstrap, type PeerBootstrapChoice } from '../../peerModel'
 import {
@@ -11,7 +11,9 @@ import {
   pairPeer,
   peerChangeEvent,
   peerError,
+  probePeer,
   resumePeerBootstrap,
+  setPeerAddress,
   type PeerPreview,
 } from '../../peerSync'
 
@@ -28,9 +30,10 @@ function configIsActive(settings: PeerSettings): boolean {
 
 export function PeerSyncSettings({ onRunSync, onModeChange }: PeerSyncSettingsProps) {
   const [settings, setSettings] = useState<PeerSettings>()
-  const [bind, setBind] = useState('0.0.0.0:39443')
-  const [address, setAddress] = useState('')
-  const [fingerprint, setFingerprint] = useState('')
+  const [bind, setBind] = useState<string>()
+  const [address, setAddress] = useState<string>()
+  const [trustRequest, setTrustRequest] = useState<{ address: string; code: string; fingerprint: string }>()
+  const trustDialog = useRef<HTMLDialogElement>(null)
   const [code, setCode] = useState('')
   const [listenerDetails, setListenerDetails] = useState<Awaited<ReturnType<typeof openPeerListener>>>()
   const [preview, setPreview] = useState<PeerPreview>()
@@ -55,6 +58,10 @@ export function PeerSyncSettings({ onRunSync, onModeChange }: PeerSyncSettingsPr
       window.removeEventListener(peerChangeEvent, refresh)
     }
   }, [onModeChange])
+
+  useEffect(() => {
+    if (trustRequest) trustDialog.current?.showModal()
+  }, [trustRequest])
 
   async function perform(action: () => Promise<unknown>) {
     setBusy(true)
@@ -83,12 +90,26 @@ export function PeerSyncSettings({ onRunSync, onModeChange }: PeerSyncSettingsPr
 
   function handleListen(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    void perform(async () => setListenerDetails(await openPeerListener(settings?.bind ?? bind)))
+    void perform(async () => { setListenerDetails(await openPeerListener(bind ?? settings?.bind ?? '0.0.0.0:39443')); setBind(undefined) })
   }
 
   function handlePair(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    void perform(() => showPreview(pairPeer(address, fingerprint, code)))
+    const endpoint = (address ?? '').trim()
+    const pairingCode = code.trim()
+    void perform(async () => {
+      const result = await probePeer(endpoint)
+      if (result.trusted) await showPreview(pairPeer(endpoint, result.fingerprint, pairingCode))
+      else setTrustRequest({ address: endpoint, code: pairingCode, fingerprint: result.fingerprint })
+    })
+  }
+
+  function handleAddressChange(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    void perform(async () => {
+      await setPeerAddress(address ?? settings?.address ?? '')
+      setAddress(undefined)
+    })
   }
 
   function handleConfirm(current: PeerPreview) {
@@ -103,6 +124,7 @@ export function PeerSyncSettings({ onRunSync, onModeChange }: PeerSyncSettingsPr
   const role = settings?.state?.role
   const listening = Boolean(settings?.bind)
   const hasPaired = Boolean(settings?.address)
+  const savingBind = role === 'listener' || (listening && bind !== undefined && bind !== settings?.bind)
 
   return (
     <div className="surface main-surface peer-settings">
@@ -114,20 +136,23 @@ export function PeerSyncSettings({ onRunSync, onModeChange }: PeerSyncSettingsPr
       </p>
       {error && <p className="field-hint is-error" role="alert">{error}</p>}
 
-      {settings && !role && !settings.pending && !hasPaired && (
+      {settings && (role === 'listener' || (!role && !settings.pending && !hasPaired)) && (
         <form className="editor-form" onSubmit={handleListen}>
           <label>
             <span>監聽位址</span>
-            <input required value={settings.bind ?? bind} onChange={(event) => setBind(event.target.value)} readOnly={listening} />
+            <input required value={bind ?? settings.bind ?? '0.0.0.0:39443'} onChange={(event) => setBind(event.target.value)} />
           </label>
+          <p className="field-hint">可填本機 IP，預設連接埠為 39443。</p>
           <div className="form-actions">
-            <button type="submit" className="primary-action" disabled={busy}>{listening ? '顯示配對資訊' : '開啟監聽'}</button>
-            {listening && <button type="button" className="ghost-action" disabled={busy} onClick={() => void perform(async () => {
+            <button type="submit" className="primary-action" disabled={busy}>{savingBind ? '儲存監聽位址' : listening ? '顯示配對資訊' : '開啟監聽'}</button>
+            {listening && !role && <button type="button" className="ghost-action" disabled={busy} onClick={() => void perform(async () => {
               await closePeerListener()
               setListenerDetails(undefined)
             })}>停止監聽</button>}
           </div>
-          {listenerDetails && <dl>
+          {settings.listenerDetails && <p>目前監聽位址：<output>{settings.listenerDetails.address}</output></p>}
+          {!role && listenerDetails?.pairingCode && <p className="field-hint">配對碼有效五分鐘。失效時按「顯示配對資訊」取得新碼。</p>}
+          {!role && listenerDetails && <dl>
             <dt>憑證指紋</dt><dd><output data-peer-fingerprint>{listenerDetails.fingerprint}</output></dd>
             {listenerDetails.pairingCode && <><dt>配對碼</dt><dd><output data-peer-code>{listenerDetails.pairingCode}</output></dd></>}
           </dl>}
@@ -136,12 +161,26 @@ export function PeerSyncSettings({ onRunSync, onModeChange }: PeerSyncSettingsPr
 
       {settings && !role && !listening && !hasPaired && (
         <form className="editor-form" onSubmit={handlePair}>
-          <label><span>對方位址</span><input required placeholder="192.168.1.10:39443" value={address} onChange={(event) => setAddress(event.target.value)} /></label>
-          <label><span>憑證指紋</span><input required value={fingerprint} onChange={(event) => setFingerprint(event.target.value)} /></label>
+          <label><span>對方位址</span><input required placeholder="192.168.1.10:39443" value={address ?? ''} onChange={(event) => setAddress(event.target.value)} /></label>
           <label><span>配對碼</span><input required autoComplete="off" value={code} onChange={(event) => setCode(event.target.value)} /></label>
           <div className="form-actions"><button type="submit" className="primary-action" disabled={busy}>配對並預覽</button></div>
         </form>
       )}
+
+      {trustRequest && <dialog ref={trustDialog} className="modal-card surface" aria-modal="true" aria-labelledby="peer-trust-title" onCancel={(event) => { event.preventDefault(); setTrustRequest(undefined) }}>
+        <h3 id="peer-trust-title">確認對方憑證</h3>
+        <p>請與對方裝置顯示的憑證指紋核對，確認相同後再信任。</p>
+        <dl><dt>對方位址</dt><dd><output>{trustRequest.address}</output></dd>
+          <dt>憑證指紋</dt><dd><output>{trustRequest.fingerprint}</output></dd></dl>
+        <div className="form-actions">
+          <button type="button" className="primary-action" disabled={busy} onClick={() => {
+            const captured = trustRequest
+            setTrustRequest(undefined)
+            void perform(() => showPreview(pairPeer(captured.address, captured.fingerprint, captured.code)))
+          }}>信任並配對</button>
+          <button type="button" className="ghost-action" autoFocus onClick={() => setTrustRequest(undefined)}>取消</button>
+        </div>
+      </dialog>}
 
       {!role && !settings?.pending && hasPaired && (
         <button type="button" className="ghost-action" disabled={busy} onClick={() => void perform(() => showPreview(loadPeerPreview()))}>重新預覽</button>
@@ -165,6 +204,13 @@ export function PeerSyncSettings({ onRunSync, onModeChange }: PeerSyncSettingsPr
         <button type="button" className="primary-action" disabled={busy || Boolean(merged.conflicts.length)} onClick={() => handleConfirm(preview)}>確認合併</button>
       </div>}
 
+      {(role === 'connector' || (!role && hasPaired)) && (
+        <form className="editor-form" onSubmit={handleAddressChange}>
+          <label><span>對方位址</span><input required value={address ?? settings?.address ?? ''} onChange={(event) => setAddress(event.target.value)} /></label>
+          <p className="field-hint">換址時沿用現有配對及憑證指紋。</p>
+          <div className="form-actions"><button type="submit" className="primary-action" disabled={busy}>儲存對方位址</button></div>
+        </form>
+      )}
       {role === 'connector' && <button type="button" className="primary-action" disabled={busy} onClick={() => void perform(onRunSync)}>立即同步</button>}
       {settings?.conflicts.map((conflict) => (
         <ConflictVersions key={conflict.id} label={conflict.label} local={conflict.local} remote={conflict.remote}>

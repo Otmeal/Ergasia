@@ -6,7 +6,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             peer::peer_listen,
             peer::peer_stop,
+            peer::peer_set_address,
             peer::peer_pair,
+            peer::peer_probe,
             peer::peer_request,
             peer::peer_respond
         ])
