@@ -17,6 +17,7 @@ import {
 } from '../../localData'
 import type { Tag, TagPayload, WorkBlock, WorkBlockGroup, WorkBlockGroupPayload, WorkBlockPayload } from '../../types'
 import { formatPendingStatus, formatSyncOutcome, getErrorMessage } from '../../utils/presentation'
+import { peerChangeEvent, runPeerSync } from '../../peerSync'
 
 export type WorkspaceData = {
   workBlocks: WorkBlock[]
@@ -63,7 +64,7 @@ export function useWorkspaceData(): WorkspaceData {
     setStatus('同步中。')
 
     try {
-      const outcome = await syncLocalData()
+      const outcome = await runPeerSync() ?? await syncLocalData()
       applySnapshot(outcome.snapshot)
       setStatus(formatSyncOutcome(outcome))
     } catch (error: unknown) {
@@ -83,7 +84,7 @@ export function useWorkspaceData(): WorkspaceData {
 
         applySnapshot(snapshot)
         setStatus(formatPendingStatus(snapshot.pendingCount))
-        void runSync()
+        void runSync().catch(() => undefined)
       })
       .catch((error: unknown) => {
         if (!cancelled) {
@@ -97,16 +98,19 @@ export function useWorkspaceData(): WorkspaceData {
   }, [applySnapshot, runSync])
 
   useEffect(() => {
-    const sync = () => void runSync()
+    const sync = () => void runSync().catch(() => undefined)
+    const refreshFromPeer = () => void refreshData().catch((error: unknown) => setStatus(getErrorMessage(error)))
     const intervalId = window.setInterval(sync, 30_000)
 
     window.addEventListener('online', sync)
+    window.addEventListener(peerChangeEvent, refreshFromPeer)
 
     return () => {
       window.clearInterval(intervalId)
       window.removeEventListener('online', sync)
+      window.removeEventListener(peerChangeEvent, refreshFromPeer)
     }
-  }, [runSync])
+  }, [refreshData, runSync])
 
   const performMutation = useCallback(
     async <Result,>(action: () => Promise<Result>): Promise<Result> => {

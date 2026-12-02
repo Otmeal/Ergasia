@@ -114,6 +114,19 @@
   overflow: hidden;
 }
 
+.peer-settings > :not(.surface-header) {
+  margin: 16px;
+}
+
+.peer-settings pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.peer-settings output {
+  overflow-wrap: anywhere;
+}
+
 .editor-surface {
   position: sticky;
   top: 18px;

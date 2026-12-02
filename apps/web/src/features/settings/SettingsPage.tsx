@@ -8,6 +8,8 @@ import {
   setSyncBaseUrl,
 } from '../../api'
 import { getErrorMessage } from '../../utils/presentation'
+import { canUsePeerSync } from '../../peerSync'
+import { PeerSyncSettings } from './PeerSyncSettings'
 
 type SettingsPageProps = {
   isSaving: boolean
@@ -19,6 +21,7 @@ type TestState = { kind: 'idle' | 'testing' | 'ok' | 'fail'; message: string }
 export function SettingsPage({ isSaving, onRunSync }: SettingsPageProps) {
   const [baseUrl, setBaseUrl] = useState(getSyncBaseUrl())
   const [test, setTest] = useState<TestState>({ kind: 'idle', message: '' })
+  const [peerModeActive, setPeerModeActive] = useState(false)
   const defaultBaseUrl = getDefaultSyncBaseUrl()
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -54,7 +57,7 @@ export function SettingsPage({ isSaving, onRunSync }: SettingsPageProps) {
 
   return (
     <section className="workspace single">
-      <div className="surface main-surface">
+      {!peerModeActive && <div className="surface main-surface">
         <div className="surface-header">
           <div>
             <h2>設定</h2>
@@ -97,7 +100,8 @@ export function SettingsPage({ isSaving, onRunSync }: SettingsPageProps) {
             </button>
           </div>
         </form>
-      </div>
+      </div>}
+      {canUsePeerSync() && <PeerSyncSettings onRunSync={onRunSync} onModeChange={setPeerModeActive} />}
     </section>
   )
 }
